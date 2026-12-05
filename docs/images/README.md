@@ -2,7 +2,7 @@
 
 [← Документация проекта](../../README.md)
 
-PNG сняты с настоящих интерфейсов Windows 0.18.0 и OpenWrt 0.1.16.
+PNG сняты с интерфейсов Windows 0.18.1 и OpenWrt 0.1.20-r13 с LuCI r12.
 Вместо пользовательского профиля используются три демонстрационных сервера
 из зарезервированных диапазонов 192.0.2.0/24, 198.51.100.0/24 и 203.0.113.0/24,
 домены example.com/example.org/example.net и вымышленные показатели состояния.
@@ -10,7 +10,8 @@ PNG сняты с настоящих интерфейсов Windows 0.18.0 и Op
 
 ## Как обновить скриншоты
 
-Из корня репозитория, после `npm ci`:
+Откройте [исходники Windows 0.18.1](https://github.com/Ktoto59/obhod-source/tree/release/windows-0.18.1).
+Из корня этой ветки, после `npm ci`:
 
 ```sh
 npx electron scripts/capture-doc-screenshots.js
@@ -21,6 +22,11 @@ npx electron scripts/capture-doc-screenshots.js
 [`scripts/test-openwrt-system.py`](../../scripts/test-openwrt-system.py) из проверенного
 rootfs в изолированной Linux-среде; см. [инструкцию разработки](../../openwrt/docs/DEVELOPMENT.md).
 Код LuCI не включается в распространяемые пакеты проекта.
+
+Для повторения скриншотов эксперимента распакуйте [архив исходников r13](https://github.com/Ktoto59/obhod-releases/releases/tag/openwrt-experimental-v0.1.20-r13)
+и задайте `OBHOD_DOC_OPENWRT_SOURCE` как путь к каталогу с подпапками `obhod` и
+`luci-app-obhod`. Путь к ресурсам штатного LuCI можно переопределить через
+`OBHOD_DOC_LUCI_TOOLS`.
 
 Сценарий открывает исходные страницы и формы, подставляет фиктивный API,
 блокирует HTTP/HTTPS-запросы и снимает окна через Electron. Пользовательский
