@@ -14,15 +14,24 @@ class ProfileStore {
   }
 
   load() {
+    return this.read().profile;
+  }
+
+  read() {
     try {
       const stored = JSON.parse(fs.readFileSync(this.filePath, 'utf8'));
       if (stored.version >= 2 && stored.tunnelsProtected) {
         const tunnels = JSON.parse(this.decrypt(stored.tunnelsProtected));
-        return validateConfig({ version: stored.version, tunnels, routing: stored.routing });
+        const profile = validateConfig({ version: stored.version, tunnels, routing: stored.routing });
+        let subscription = null;
+        if (stored.subscriptionProtected) {
+          try { subscription = JSON.parse(this.decrypt(stored.subscriptionProtected)); } catch { /* Keep the saved connections. */ }
+        }
+        return { profile, subscription };
       }
-      return this.migrateLegacy(stored);
+      return { profile: this.migrateLegacy(stored), subscription: null };
     } catch {
-      return validateConfig(structuredClone(DEFAULT_CONFIG));
+      return { profile: validateConfig(structuredClone(DEFAULT_CONFIG)), subscription: null };
     }
   }
 
@@ -46,7 +55,7 @@ class ProfileStore {
     return validateConfig(config);
   }
 
-  save(input) {
+  save(input, subscription = null) {
     const config = validateConfig(input);
     if (!this.safeStorage.isEncryptionAvailable()) throw new Error('Защищённое хранилище Windows недоступно.');
     fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
@@ -55,6 +64,7 @@ class ProfileStore {
       routing: config.routing,
       tunnelsProtected: this.safeStorage.encryptString(JSON.stringify(config.tunnels)).toString('base64')
     };
+    if (subscription) stored.subscriptionProtected = this.safeStorage.encryptString(JSON.stringify(subscription)).toString('base64');
     const temporary = `${this.filePath}.tmp`;
     fs.writeFileSync(temporary, JSON.stringify(stored, null, 2), { mode: 0o600 });
     fs.renameSync(temporary, this.filePath);

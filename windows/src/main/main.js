@@ -1,6 +1,7 @@
 const { app, BrowserWindow, ipcMain, safeStorage, Tray, Menu, nativeImage, clipboard, dialog, powerMonitor, net } = require('electron');
 const fs = require('node:fs');
 const { autoUpdater } = require('electron-updater');
+const { getNetSession } = require('electron-updater/out/electronHttpExecutor');
 const { redactSensitive } = require('./redact');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
@@ -10,8 +11,11 @@ const { RecoveryController } = require('./recovery-controller');
 const { MAX_BYTES, encodeBackup, decodeBackup, inspectBackup, prepareImport, importSummary } = require('./backup');
 const { applyImport } = require('./import-transaction');
 const { testDnsLatency } = require('./dns-latency');
+const { secureFetch } = require('./secure-fetch');
+const { configureUpdaterProxy } = require('./updater-proxy');
 const { parseWireGuardConfig, parseProxyUri, PODKOP_PRESETS } = require('../../../shared/profile');
 const { loadSubscription, mergeSubscription } = require('../../../shared/subscription');
+const { SubscriptionService } = require('./subscription-service');
 const { listInstalledApplications, listRunningApplications } = require('./application-catalog');
 
 let mainWindow;
@@ -21,6 +25,7 @@ let backupBusy = false;
 let pendingBackup = null;
 const assertBackupIdle = () => { if (backupBusy) throw new Error('Дождитесь завершения переноса настроек.'); };
 let recovery;
+let subscriptions;
 let tray;
 let isQuitting = false;
 let stoppingForQuit = false;
@@ -29,12 +34,18 @@ let updateReady = false;
 let availableUpdateVersion = '';
 let updateState = { type: 'idle', message: 'Обновления ещё не проверялись.', version: '', checkedAt: null };
 let publicIpCache = { value: '', checkedAt: 0 };
+let updaterProxy;
+
+async function prepareUpdaterNetwork() {
+  updaterProxy ||= configureUpdaterProxy(getNetSession(), () => store.load().routing);
+  try { await updaterProxy; } catch (error) { updaterProxy = null; throw error; }
+}
 
 async function getPublicIp() {
   if (publicIpCache.value && Date.now() - publicIpCache.checkedAt < 10 * 60 * 1000) return publicIpCache.value;
-  const response = await fetch('https://api.ipify.org?format=json', {
+  const response = await secureFetch('https://api.ipify.org?format=json', {
     signal: AbortSignal.timeout(5000), headers: { Accept: 'application/json' }
-  });
+  }, store.load().routing);
   if (!response.ok) throw new Error(`Сервис внешнего IP ответил с кодом ${response.status}.`);
   const value = String((await response.json()).ip || '').trim();
   if (!value) throw new Error('Сервис внешнего IP вернул пустой адрес.');
@@ -130,6 +141,7 @@ async function checkForUpdates(manual = false) {
     return result;
   }
   try {
+    await prepareUpdaterNetwork();
     await autoUpdater.checkForUpdates();
     return { supported: true };
   } catch (error) {
@@ -145,6 +157,7 @@ async function downloadUpdate() {
     version: availableUpdateVersion, percent: 0
   });
   try {
+    await prepareUpdaterNetwork();
     await autoUpdater.downloadUpdate();
     return { downloaded: true };
   } catch (error) {
@@ -515,6 +528,26 @@ function createWindow() {
             && (await window.obhod.loadProfile()).tunnels.length === afterSubscription.tunnels.length;
           document.getElementById('proxyDialog').close();
           config = await window.obhod.saveProfile(beforeSubscription); renderAll();
+          showSettingsPane('tunnels');
+          document.getElementById('openSubscription').click();
+          document.getElementById('subscriptionUrl').value = 'https://subscription.invalid/fixture-token';
+          document.getElementById('subscriptionForm').requestSubmit();
+          await waitForSubscription(() => !document.getElementById('subscriptionDialog').open && config.subscriptionIds.length === 1);
+          const initial = await window.obhod.loadProfile();
+          const interval = document.getElementById('subscriptionInterval');
+          interval.value = '0';
+          interval.dispatchEvent(new Event('change'));
+          await wait(100);
+          const manual = (await window.obhod.subscriptionStatus()).subscription.nextAt === 0;
+          document.getElementById('refreshSubscription').click();
+          await waitForSubscription(() => config.subscriptionRevision !== initial.subscriptionRevision);
+          const refreshed = await window.obhod.loadProfile();
+          document.getElementById('detachSubscription').click();
+          await waitForSubscription(() => !config.subscriptionIds.length && !document.getElementById('openSubscription').hidden);
+          const managedSubscription = manual && refreshed.subscriptionIds[0] === initial.subscriptionIds[0]
+            && refreshed.tunnels.at(-1).server === '192.0.2.12'
+            && (await window.obhod.loadProfile()).tunnels.at(-1).id === refreshed.subscriptionIds[0];
+          config = await window.obhod.saveProfile(beforeSubscription); renderAll();
           // Exercise the real IPC, encryption, preview and import in the isolated test profile.
           const fixture = await window.obhod.loadProfile();
           fixture.tunnels = [{ id: 'backup-test', type: 'socks5', name: 'Резервная копия', server: '127.0.0.1', serverPort: 1080, username: 'backup-user', password: 'backup-secret' }];
@@ -547,7 +580,7 @@ function createWindow() {
           if ((await window.obhod.loadProfile()).tunnels[0].password !== 'backup-secret') throw new Error('Import did not restore credentials');
           showView('home');
           if (document.documentElement.scrollHeight > window.innerHeight + 1) throw new Error('Home scrolls after import');
-          return { firstLaunch, onboardingFlow, fullWindowBackground, navigation, stickyTabs, settingsIcons, nativeFrameLayout, creationMode, editingMode, basic, advanced, proxyModeFields, tunModeFields, stageOneProtocols: stageOneProtocols && awgFields, applicationRules, applicationPicker, modalScrollLock, fieldErrors, requiredTunnelFields, diagnostics, journalLayout, stickySave, toastPlacement, compactPresets, repeatOnboarding, activeBackground, stoppedBackground, updateError, subscriptionImport, failoverSelectAll, failoverSummaryLayout };
+          return { firstLaunch, onboardingFlow, fullWindowBackground, navigation, stickyTabs, settingsIcons, nativeFrameLayout, creationMode, editingMode, basic, advanced, proxyModeFields, tunModeFields, stageOneProtocols: stageOneProtocols && awgFields, applicationRules, applicationPicker, modalScrollLock, fieldErrors, requiredTunnelFields, diagnostics, journalLayout, stickySave, toastPlacement, compactPresets, repeatOnboarding, activeBackground, stoppedBackground, updateError, subscriptionImport, managedSubscription, failoverSelectAll, failoverSummaryLayout };
         })().catch((error) => ({ __error: error.stack || error.message }))`);
         if (result.__error) throw new Error(result.__error);
         const failed = Object.entries(result).filter(([, value]) => !value).map(([key]) => key);
@@ -606,6 +639,16 @@ app.whenReady().then(async () => {
     if (event.unexpectedExit) recovery.handleUnexpectedExit();
   };
   await service.recoverStaleProxy();
+  let fixtureHost = 10;
+  const fetchSubscription = uiTest ? async () => new Response(
+    `vless://11111111-1111-4111-8111-111111111111@192.0.2.${++fixtureHost}:443?security=tls&sni=example.com#Managed`
+  ) : secureFetch;
+  subscriptions = new SubscriptionService({
+    store, fetchImpl: fetchSubscription, running: () => service.isRunning() ? service.process : null,
+    canSave: () => !backupBusy && !isQuitting,
+    onChange: (status) => mainWindow?.webContents.send('subscription:event', status)
+  });
+  subscriptions.schedule();
 
   if (uiTest) {
     // Native pickers are replaced only in the isolated --ui-test process.
@@ -614,23 +657,23 @@ app.whenReady().then(async () => {
     dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [file] });
   }
 
-  ipcMain.handle('profile:load', () => store.load());
+  ipcMain.handle('profile:load', () => subscriptions.view());
   ipcMain.handle('profile:save', (_event, profile) => {
     assertBackupIdle();
-    const saved = store.save(profile);
+    const saved = subscriptions.save(profile);
     applyLoginSettings(saved);
     return saved;
   });
   ipcMain.handle('engine:status', () => service.status());
   ipcMain.handle('engine:start', async (_event, profile) => {
     assertBackupIdle();
-    const saved = store.save(profile);
+    const saved = subscriptions.save(profile);
     applyLoginSettings(saved);
     return recovery.start(saved);
   });
   ipcMain.handle('engine:apply', async (_event, profile) => {
     assertBackupIdle();
-    const saved = store.save(profile);
+    const saved = subscriptions.save(profile);
     applyLoginSettings(saved);
     const result = await recovery.apply(saved);
     return { profile: saved, ...result };
@@ -682,8 +725,15 @@ app.whenReady().then(async () => {
     backupBusy = true;
     try {
       const candidate = prepareImport(store.load(), pendingBackup.decoded, mode);
-      return await applyImport({ store, recovery, service, candidate });
-    } finally { pendingBackup = null; backupBusy = false; }
+      const subscription = pendingBackup.decoded.kind === 'rules' ? store.read().subscription : null;
+      const result = await applyImport({ store, recovery, service, candidate, subscription });
+      return { ...result, profile: subscriptions.view() };
+    } finally {
+      pendingBackup = null;
+      backupBusy = false;
+      subscriptions.schedule();
+      subscriptions.onChange(subscriptions.status());
+    }
   });
   ipcMain.on('network:status-changed', (_event, online) => recovery.handleNetworkChange(online));
   ipcMain.handle('engine:connection-info', (_event, profile) => service.connectionInfo(profile));
@@ -693,7 +743,14 @@ app.whenReady().then(async () => {
   ipcMain.handle('tunnel:parse', (_event, text, name) => parseWireGuardConfig(text, name));
   ipcMain.handle('proxy:parse', (_event, text, name) => parseProxyUri(text, name));
   ipcMain.handle('subscription:import', async (_event, text, existing = []) =>
-    mergeSubscription(existing, await loadSubscription(text)));
+    mergeSubscription(existing, await loadSubscription(text, {
+      fetchImpl: (url, options) => secureFetch(url, options, store.load().routing)
+    })));
+  ipcMain.handle('subscription:status', () => subscriptions.status());
+  ipcMain.handle('subscription:attach', (_event, url) => subscriptions.refresh(String(url || '')));
+  ipcMain.handle('subscription:refresh', () => subscriptions.refresh());
+  ipcMain.handle('subscription:interval', (_event, interval) => subscriptions.changeInterval(interval));
+  ipcMain.handle('subscription:detach', () => subscriptions.detach());
   ipcMain.handle('tunnel:test', (_event, tunnel) => service.testTunnel(tunnel));
   ipcMain.handle('catalog:presets', () => PODKOP_PRESETS);
   ipcMain.handle('applications:select', async () => {
@@ -731,7 +788,7 @@ app.whenReady().then(async () => {
 
   applyLoginSettings(startupProfile);
   recovery.handleNetworkChange(net.isOnline());
-  powerMonitor.on('resume', () => recovery.handleResume());
+  powerMonitor.on('resume', () => { recovery.handleResume(); subscriptions.schedule(); });
   if (!uiTest) createTray();
   createWindow();
   setupUpdater();

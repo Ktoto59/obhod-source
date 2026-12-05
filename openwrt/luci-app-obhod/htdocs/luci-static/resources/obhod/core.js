@@ -25,9 +25,60 @@ const native = {
     return 0;
   } }
 };
-const modules = {"./profile": function(module, exports, require) {
+const modules = {"./dns": function(module, exports, require) {
+const BOOTSTRAP_HOSTS = Object.freeze({
+  '1.1.1.1': 'cloudflare-dns.com',
+  '1.0.0.1': 'cloudflare-dns.com',
+  '8.8.8.8': 'dns.google',
+  '8.8.4.4': 'dns.google'
+});
+const BOOTSTRAP_DEFAULTS = Object.freeze(Object.keys(BOOTSTRAP_HOSTS));
+const LEGACY_DOH = Object.freeze({
+  ...Object.fromEntries(BOOTSTRAP_DEFAULTS.map(ip => [ip, [BOOTSTRAP_HOSTS[ip], '/dns-query']])),
+  'dns.google': ['dns.google', '/dns-query'],
+  '9.9.9.9': ['dns.quad9.net', '/dns-query'],
+  '9.9.9.10': ['dns10.quad9.net', '/dns-query'],
+  '94.140.14.14': ['dns.adguard-dns.com', '/dns-query'],
+  '76.76.2.0': ['freedns.controld.com', '/p0'],
+  '76.76.2.2': ['freedns.controld.com', '/p2']
+});
+
+function legacyDoH(address) {
+  return Object.hasOwn(LEGACY_DOH, address) ? LEGACY_DOH[address] : ['cloudflare-dns.com', '/dns-query'];
+}
+
+function bootstrapAddresses(value, legacy) {
+  if (value != null && !Array.isArray(value) && typeof value !== 'string') {
+    throw new Error('Bootstrap DoH: укажите IP-адреса Cloudflare или Google.');
+  }
+  const entries = Array.isArray(value) ? value : String(value || '').split(/[\s,]+/);
+  const addresses = [...new Set(entries.map(address => String(address).trim()).filter(Boolean))];
+  if (!addresses.length) {
+    const preferred = BOOTSTRAP_DEFAULTS.includes(legacy) ? [legacy] : [];
+    return [...new Set([...preferred, ...BOOTSTRAP_DEFAULTS])];
+  }
+  if (addresses.some(address => !BOOTSTRAP_DEFAULTS.includes(address))) {
+    throw new Error('Bootstrap DoH: укажите 1.1.1.1, 1.0.0.1, 8.8.8.8 или 8.8.4.4.');
+  }
+  return addresses;
+}
+
+function pinnedDoH(tag, address, detour) {
+  const host = BOOTSTRAP_HOSTS[address];
+  return {
+    type: 'https', tag, server: address, server_port: 443, path: '/dns-query',
+    tls: { enabled: true, server_name: host }, headers: { Host: host },
+    ...(detour ? { detour } : {})
+  };
+}
+
+module.exports = { BOOTSTRAP_DEFAULTS, BOOTSTRAP_HOSTS, bootstrapAddresses, legacyDoH, pinnedDoH };
+
+},
+"./profile": function(module, exports, require) {
 const { randomUUID } = require('node:crypto');
 const path = require('node:path');
+const { bootstrapAddresses, legacyDoH } = require('./dns');
 
 const PODKOP_PRESETS = Object.freeze({
   russia_inside: 'Россия: доступ изнутри', russia_outside: 'Россия: доступ снаружи',
@@ -65,7 +116,7 @@ const DEFAULT_CONFIG = Object.freeze({
     dnsResolverEnabled: false,
     dnsProtocol: 'tls',
     dnsServer: 'one.one.one.one',
-    dnsBootstrap: '1.1.1.1',
+    dnsBootstrapServers: bootstrapAddresses(),
     dnsPath: '/dns-query',
     dnsTtl: 60,
     presetIds: ['discord', 'meta', 'russia_inside', 'telegram', 'google_ai'],
@@ -356,6 +407,7 @@ function validateConfig(input = {}) {
   const legacyTrafficMode = routingInput.enableSystemProxy === false ? 'local-proxy' : 'system-proxy';
   const trafficMode = ['tun', 'system-proxy', 'local-proxy'].includes(routingInput.trafficMode)
     ? routingInput.trafficMode : legacyTrafficMode;
+  const legacyDns = ['udp', 'tcp'].includes(routingInput.dnsProtocol) ? legacyDoH(routingInput.dnsServer) : null;
   const routing = {
     activeTunnelId: routingInput.activeTunnelId ? String(routingInput.activeTunnelId) : null,
     failoverEnabled: routingInput.failoverEnabled === true,
@@ -365,10 +417,10 @@ function validateConfig(input = {}) {
       ? Number(routingInput.failoverTolerance) : 80,
     testUrl: /^https?:\/\//i.test(String(routingInput.testUrl || '')) ? String(routingInput.testUrl) : 'https://www.gstatic.com/generate_204',
     dnsResolverEnabled: routingInput.dnsResolverEnabled === true,
-    dnsProtocol: ['udp', 'tcp', 'tls', 'https'].includes(routingInput.dnsProtocol) ? routingInput.dnsProtocol : 'tls',
-    dnsServer: String(routingInput.dnsServer || 'one.one.one.one').trim().slice(0, 253),
-    dnsBootstrap: String(routingInput.dnsBootstrap || '1.1.1.1').trim().slice(0, 253),
-    dnsPath: String(routingInput.dnsPath || '/dns-query').trim().slice(0, 200),
+    dnsProtocol: legacyDns || routingInput.dnsProtocol === 'https' ? 'https' : 'tls',
+    dnsServer: legacyDns?.[0] || String(routingInput.dnsServer || 'one.one.one.one').trim().slice(0, 253),
+    dnsBootstrapServers: bootstrapAddresses(routingInput.dnsBootstrapServers, routingInput.dnsBootstrap),
+    dnsPath: legacyDns?.[1] || String(routingInput.dnsPath || '/dns-query').trim().slice(0, 200),
     dnsTtl: Number.isInteger(Number(routingInput.dnsTtl)) && Number(routingInput.dnsTtl) >= 1 && Number(routingInput.dnsTtl) <= 86400
       ? Number(routingInput.dnsTtl) : 60,
     presetIds: normalizePresetIds(routingInput.presetIds),
@@ -395,7 +447,6 @@ function validateConfig(input = {}) {
   if (routing.failoverEnabled && routing.failoverTunnelIds.length < 2) routing.failoverEnabled = false;
   if (!Number.isInteger(routing.listenPort) || routing.listenPort < 1024 || routing.listenPort > 65535) throw new Error('Локальный порт должен быть от 1024 до 65535.');
   if (!/^[a-z0-9_.:-]+$/i.test(routing.dnsServer)) throw new Error('Укажите корректный адрес DNS-сервера.');
-  if (!/^[a-z0-9_.:-]+$/i.test(routing.dnsBootstrap)) throw new Error('Укажите корректный адрес bootstrap DNS-сервера.');
   if (!routing.dnsPath.startsWith('/')) throw new Error('Путь DoH должен начинаться с /.');
   return { version: 6, tunnels, routing };
 }
@@ -410,6 +461,7 @@ module.exports = {
 "./config-generator": function(module, exports, require) {
 const { validateConfig } = require('./profile');
 const net = require('node:net');
+const { BOOTSTRAP_DEFAULTS, BOOTSTRAP_HOSTS, pinnedDoH } = require('./dns');
 
 const PRESET_BASE = 'https://github.com/itdoginfo/allow-domains/releases/latest/download';
 
@@ -434,7 +486,7 @@ function makeWireGuardEndpoint(tunnel, tag = 'proxy') {
   return {
     type: 'wireguard', tag, system: false, mtu: tunnel.mtu,
     address: addresses, private_key: tunnel.privateKey, peers: [peer],
-    domain_resolver: { server: 'direct-dns', strategy: ipv4Only ? 'ipv4_only' : 'prefer_ipv4' },
+    domain_resolver: { server: 'bootstrap-dns', strategy: ipv4Only ? 'ipv4_only' : 'prefer_ipv4' },
     ...(ipv4Only ? { inet4_bind_address: '0.0.0.0' } : {})
   };
 }
@@ -467,7 +519,7 @@ function makeTls(tunnel) {
 function makeProxyOutbound(tunnel, tag) {
   const base = {
     type: tunnel.type === 'socks5' ? 'socks' : tunnel.type, tag, server: tunnel.server, server_port: tunnel.serverPort,
-    domain_resolver: { server: 'direct-dns', strategy: 'ipv4_only' }
+    domain_resolver: { server: 'bootstrap-dns', strategy: 'ipv4_only' }
   };
   if (['socks5', 'http'].includes(tunnel.type)) {
     if (tunnel.username) base.username = tunnel.username;
@@ -551,16 +603,18 @@ function makeAwgEndpoint(tunnel, tag = 'proxy') {
     h1: tunnel.h1, h2: tunnel.h2, h3: tunnel.h3, h4: tunnel.h4,
     i1: tunnel.i1, i2: tunnel.i2, i3: tunnel.i3, i4: tunnel.i4, i5: tunnel.i5,
     peers: [peer],
-    domain_resolver: { server: 'direct-dns', strategy: ipv4Only ? 'ipv4_only' : 'prefer_ipv4' },
+    domain_resolver: { server: 'bootstrap-dns', strategy: ipv4Only ? 'ipv4_only' : 'prefer_ipv4' },
     ...(ipv4Only ? { inet4_bind_address: '0.0.0.0' } : {})
   };
 }
 
-function makeProxyDnsServer(config, proxyTag, fallbackServer) {
+function makeProxyDnsServer(config, proxyTag) {
   if (!config.routing.dnsResolverEnabled) {
-    // Every supported group member can carry TCP, including HTTP CONNECT and
-    // SOCKS servers without UDP ASSOCIATE. A fixed peer keeps its original DNS.
-    return { tag: 'proxy-dns', type: config.routing.failoverEnabled ? 'tcp' : 'udp', server: fallbackServer || '8.8.8.8', detour: proxyTag };
+    return pinnedDoH('proxy-dns', '8.8.8.8', proxyTag);
+  }
+  const { dnsProtocol, dnsServer, dnsPath } = config.routing;
+  if (dnsProtocol === 'https' && Object.hasOwn(BOOTSTRAP_HOSTS, dnsServer) && dnsPath === '/dns-query') {
+    return pinnedDoH('proxy-dns', dnsServer, proxyTag);
   }
   const server = {
     tag: 'proxy-dns', type: config.routing.dnsProtocol, server: config.routing.dnsServer, detour: proxyTag
@@ -575,7 +629,7 @@ function makeProxyDnsServer(config, proxyTag, fallbackServer) {
   return server;
 }
 
-function generateConfig(input) {
+function generateConfig(input, { bootstrapPort = 1155 } = {}) {
   const preparedRuleSets = Array.isArray(input?.preparedRuleSets) ? input.preparedRuleSets : [];
   const controllerPort = Number(input?.routing?.controllerPort);
   const config = validateConfig(input);
@@ -585,11 +639,6 @@ function generateConfig(input) {
     ? config.routing.failoverTunnelIds.map((id) => config.tunnels.find((item) => item.id === id)).filter(Boolean)
     : [tunnel];
   const ipv4Only = selectedTunnels.every((item) => !isWireGuardFamily(item) || item.networkFamily !== 'dual');
-  // A urltest group can select any member, including one which cannot reach a
-  // different WireGuard peer's private resolver. Use the public default through
-  // the group; explicit DNS settings still take precedence in makeProxyDnsServer.
-  const proxyDns = !config.routing.failoverEnabled && isWireGuardFamily(tunnel)
-    ? (ipv4Only ? tunnel.dns.find((value) => !value.includes(':')) : tunnel.dns[0]) : null;
   const proxyTag = config.routing.failoverEnabled ? 'proxy' : tunnelTag(tunnel);
   const enabledApplicationRules = config.routing.trafficMode === 'tun'
     ? config.routing.applicationRules.filter((item) => item.enabled)
@@ -622,24 +671,27 @@ function generateConfig(input) {
     ...config.routing.presetIds.map((id) => presetRuleSet(id, preparedRuleSets, config.routing.updateInterval)),
     ...enabledRemote.map((list) => remoteRuleSet(list, preparedRuleSets, config.routing.updateInterval))
   ];
+  for (const set of ruleSets) if (set.type === 'remote') set.download_detour = 'dns-infrastructure';
   const dnsRouteOptions = config.routing.dnsResolverEnabled ? { rewrite_ttl: config.routing.dnsTtl } : {};
-  const dnsRules = enabledApplicationRules.map((applicationRule) => ({
+  const dnsRules = config.routing.localLists
+    .filter((item) => item.enabled && item.domains.length)
+    .map((item) => ({ domain_suffix: item.domains, action: 'route', server: 'proxy-dns', ...dnsRouteOptions }));
+  const dnsRuleSetTags = [...presetTags, ...enabledRemote.filter((item) => item.kind === 'domains').map((item) => `remote-${item.id}`)];
+  if (dnsRuleSetTags.length) dnsRules.push({ rule_set: dnsRuleSetTags, action: 'route', server: 'proxy-dns', ...dnsRouteOptions });
+  dnsRules.push(...enabledApplicationRules.map((applicationRule) => ({
     process_path: [applicationRule.path], action: 'route',
     server: applicationRule.action === 'direct' ? 'direct-dns' : 'proxy-dns',
     ...(applicationRule.action === 'proxy' ? dnsRouteOptions : {})
-  }));
-  dnsRules.push(...config.routing.localLists
-    .filter((item) => item.enabled && item.domains.length)
-    .map((item) => ({ domain_suffix: item.domains, action: 'route', server: 'proxy-dns', ...dnsRouteOptions })));
-  const dnsRuleSetTags = [...presetTags, ...enabledRemote.filter((item) => item.kind === 'domains').map((item) => `remote-${item.id}`)];
-  if (dnsRuleSetTags.length) dnsRules.push({ rule_set: dnsRuleSetTags, action: 'route', server: 'proxy-dns', ...dnsRouteOptions });
+  })));
 
   const inbounds = [{ type: 'mixed', tag: 'mixed-in', listen: '127.0.0.1', listen_port: config.routing.listenPort }];
   if (config.routing.trafficMode === 'tun') {
     inbounds.unshift({
       type: 'tun', tag: 'tun-in', interface_name: 'obhod-tun',
       address: ['172.19.0.1/30'], mtu: 1500, stack: 'mixed',
-      auto_route: true, strict_route: config.routing.strictRoute
+      auto_route: true, strict_route: config.routing.strictRoute,
+      // The desktop bootstrap listener runs outside sing-box's own dialer.
+      route_exclude_address: BOOTSTRAP_DEFAULTS.map(address => `${address}/32`)
     });
   }
 
@@ -650,11 +702,12 @@ function generateConfig(input) {
     } : {}),
     dns: {
       servers: [
-        { tag: 'direct-dns', type: 'https', server: '1.1.1.1' },
-        ...(config.routing.dnsResolverEnabled ? [{ tag: 'bootstrap-dns', type: 'udp', server: config.routing.dnsBootstrap }] : []),
-        makeProxyDnsServer(config, proxyTag, proxyDns)
+        pinnedDoH('direct-dns', '1.1.1.1'),
+        { tag: 'bootstrap-dns', type: 'tcp', server: '127.0.0.1', server_port: bootstrapPort },
+        makeProxyDnsServer(config, proxyTag)
       ],
       rules: dnsRules,
+      independent_cache: true,
       final: 'direct-dns'
     },
     inbounds,
@@ -662,7 +715,8 @@ function generateConfig(input) {
       ? makeAwgEndpoint(item, tunnelTag(item))
       : makeWireGuardEndpoint(item, tunnelTag(item)))),
     outbounds: [
-      { type: 'direct', tag: 'direct' },
+      { type: 'direct', tag: 'direct', domain_resolver: { server: 'direct-dns', strategy: ipv4Only ? 'ipv4_only' : 'prefer_ipv4' } },
+      { type: 'direct', tag: 'dns-infrastructure', domain_resolver: { server: 'bootstrap-dns', strategy: 'ipv4_only' } },
       ...selectedTunnels.filter((item) => !isWireGuardFamily(item)).map((item) => makeProxyOutbound(item, tunnelTag(item))),
       ...(config.routing.failoverEnabled ? [{
         type: 'urltest', tag: 'proxy', outbounds: selectedTunnels.map(tunnelTag),
@@ -678,8 +732,8 @@ function generateConfig(input) {
   };
 }
 
-function stringifyConfig(config, redact = false) {
-  const result = generateConfig(config);
+function stringifyConfig(config, redact = false, options) {
+  const result = generateConfig(config, options);
   if (redact) {
     for (const endpoint of result.endpoints || []) {
       endpoint.private_key = '••••••••';
@@ -787,11 +841,12 @@ async function loadSubscription(source, { fetchImpl = fetch } = {}) {
   }
 }
 
-module.exports = { MAX_SUBSCRIPTION_BYTES, MAX_SUBSCRIPTION_CONNECTIONS, parseSubscription, loadSubscription, mergeSubscription };
+module.exports = { MAX_SUBSCRIPTION_BYTES, MAX_SUBSCRIPTION_CONNECTIONS, parseSubscription, loadSubscription, mergeSubscription, connectionIdentity };
 
 },
 "./dns-pool": function(module, exports, require) {
 const net = require('node:net');
+const { BOOTSTRAP_HOSTS, pinnedDoH } = require('./dns');
 
 const POOLS = Object.freeze({ direct: 1153, proxy: 1154, bootstrap: 1155 });
 const LEAF_PORT = 12053;
@@ -812,19 +867,15 @@ function parseUpstream(value) {
   if (value.length > 2048 || /[\x00-\x20]/.test(value)) throw new Error('Адрес DNS содержит пробелы или слишком длинный.');
   let url;
   try {
-    const text = net.isIP(value) === 6 ? `udp://[${value}]` : /^[a-z]+:\/\//i.test(value) ? value : `udp://${value}`;
-    url = new URL(text);
-  } catch (_) { throw new Error('Неверный адрес DNS. Используйте IP, udp://, tcp://, tls:// или https://.'); }
+    url = new URL(value);
+  } catch (_) { throw new Error('Неверный адрес DNS. Используйте tls:// или https://.'); }
   const protocol = url.protocol.slice(0, -1);
-  if (!['udp', 'tcp', 'tls', 'https'].includes(protocol) || url.username || url.password || url.hash) {
-    throw new Error('DNS поддерживает UDP, TCP, TLS и HTTPS без логина, пароля и фрагмента URL.');
+  if (!['tls', 'https'].includes(protocol) || url.username || url.password || url.hash) {
+    throw new Error('Укажите DNS через TLS или HTTPS без логина, пароля и фрагмента URL.');
   }
   const server = url.hostname.replace(/^\[|\]$/g, '').toLowerCase();
-  if (!/^[a-z]+:\/\//i.test(value) && !net.isIP(server)) {
-    throw new Error('Для имени DNS-сервера укажите протокол, например tls://dns.example.com. Без протокола используйте IP.');
-  }
-  const port = Number(url.port || (protocol === 'https' ? 443 : protocol === 'tls' ? 853 : 53));
-  if (!server || (!net.isIP(server) && !/^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z0-9-]+\.?$/i.test(server)) || !Number.isInteger(port) || port < 1 || port > 65535) {
+  const port = Number(url.port || (protocol === 'https' ? 443 : 853));
+  if (!server || (!net.isIP(server) && !/^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z0-9-]+\.?$/i.test(server)) || !Number.isInteger(port) || port < 1 || port > 65535 || port === 53) {
     throw new Error('Укажите корректное имя или IP и порт DNS-сервера.');
   }
   if (protocol !== 'https' && ((url.pathname && url.pathname !== '/') || url.search)) {
@@ -844,13 +895,7 @@ function normalizeDnsPool(options, routing) {
   const list = entries(options.dnsUpstreams).map(parseUpstream);
   const upstreams = [...new Map(list.map(v => [JSON.stringify(v), v])).values()];
   if (upstreams.length < 2 || upstreams.length > 4) throw new Error('Для группы укажите от двух до четырёх разных DNS-серверов.');
-  let bootstrap = entries(options.dnsBootstrapServers || routing.dnsBootstrap);
-  try { bootstrap = [...new Set(bootstrap.map(ip => net.isIP(ip) === 6 ? new URL(`http://[${ip}]`).hostname.replace(/^\[|\]$/g, '') : ip))]; }
-  catch (_) { throw new Error('Bootstrap: укажите IP-адреса без имени интерфейса.'); }
-  if (!bootstrap.length || bootstrap.length > 4 || bootstrap.some(ip => !net.isIP(ip) || localAddress(ip))) {
-    throw new Error('Bootstrap: укажите от одного до четырёх IP-адресов, по одному в строке.');
-  }
-  return { mode, upstreams, bootstrap };
+  return { mode, upstreams };
 }
 
 function configureDnsPool(config, profile, options) {
@@ -860,18 +905,21 @@ function configureDnsPool(config, profile, options) {
     throw new Error('Локальный порт прокси занят группой DNS. Выберите другой порт прокси.');
   }
   const proxyTag = profile.routing.failoverEnabled ? 'proxy' : `tunnel-${profile.routing.activeTunnelId.replace(/[^a-z0-9_-]/gi, '_')}`;
-  const servers = config.dns.servers.filter(s => !['direct-dns', 'proxy-dns', 'bootstrap-dns'].includes(s.tag));
+  const servers = config.dns.servers.filter(s => !['direct-dns', 'proxy-dns'].includes(s.tag));
   const rules = [], inbounds = [];
   function leaf(group, index, upstream) {
     const tag = `dns-upstream-${group}-${index}`, inbound = `dns-leaf-${group}-${index}`;
-    const offset = group === 'direct' ? 0 : group === 'proxy' ? 4 : 8;
-    const dns = { tag, type: upstream.protocol, server: upstream.server, server_port: upstream.port,
+    const offset = group === 'direct' ? 0 : 4;
+    let dns = { tag, type: upstream.protocol, server: upstream.server, server_port: upstream.port,
       ...(group === 'proxy' ? { detour: proxyTag } : {}) };
     if (!net.isIP(upstream.server)) dns.domain_resolver = { server: 'bootstrap-dns', strategy: 'ipv4_only' };
     if (['https', 'tls'].includes(upstream.protocol)) {
       dns.tls = { enabled: true, ...(!net.isIP(upstream.server) ? { server_name: upstream.server } : {}) };
     }
     if (upstream.protocol === 'https') dns.path = upstream.path;
+    if (upstream.protocol === 'https' && upstream.port === 443 && upstream.path === '/dns-query' && Object.hasOwn(BOOTSTRAP_HOSTS, upstream.server)) {
+      dns = pinnedDoH(tag, upstream.server, dns.detour);
+    }
     servers.push(dns);
     inbounds.push({ type: 'direct', tag: inbound, listen: '127.0.0.1', listen_port: LEAF_PORT + offset + index });
     rules.push({ inbound: [inbound], action: 'route', server: tag, disable_cache: true });
@@ -880,20 +928,6 @@ function configureDnsPool(config, profile, options) {
     servers.push({ tag: `${group}-dns`, type: 'udp', server: '127.0.0.1', server_port: POOLS[group] });
     pool.upstreams.forEach((upstream, index) => leaf(group, index, upstream));
   }
-  if (pool.bootstrap.length === 1) servers.push({ tag: 'bootstrap-dns', type: 'udp', server: pool.bootstrap[0] });
-  else {
-    servers.push({ tag: 'bootstrap-dns', type: 'udp', server: '127.0.0.1', server_port: POOLS.bootstrap });
-    pool.bootstrap.forEach((ip, index) => servers.push({ tag: `dns-upstream-bootstrap-${index}`, type: 'udp', server: ip, server_port: 53 }));
-  }
-  // Infrastructure resolution must work before sing-box opens its inbounds.
-  // Client/direct resolution continues to use the encrypted upstream pool.
-  config.route.default_domain_resolver = { server: 'bootstrap-dns', strategy: 'ipv4_only' };
-  for (const outbound of [...config.outbounds, ...config.endpoints]) {
-    if (outbound.tag === 'direct') outbound.domain_resolver = { server: 'direct-dns', strategy: 'ipv4_only' };
-    else if (outbound.domain_resolver) outbound.domain_resolver.server = 'bootstrap-dns';
-  }
-  config.outbounds.push({ type: 'direct', tag: 'dns-infrastructure', domain_resolver: { server: 'bootstrap-dns', strategy: 'ipv4_only' } });
-  for (const set of config.route.rule_set) if (set.type === 'remote' && !options.downloadListsViaProxy) set.download_detour = 'dns-infrastructure';
   config.dns.servers = servers;
   config.dns.rules.unshift(...rules);
   config.inbounds.push(...inbounds);
@@ -907,6 +941,7 @@ module.exports = { configureDnsPool, normalizeDnsPool, parseUpstream, POOLS, LEA
 const { DEFAULT_CONFIG, validateConfig } = require('./profile');
 const { generateConfig, tunnelTag } = require('./config-generator');
 const { configureDnsPool } = require('./dns-pool');
+const { bootstrapAddresses } = require('./dns');
 
 function configureFakeIp(config, profile, options) {
   const selectedDns = config.dns.rules.filter(rule => rule.server === 'proxy-dns').map(rule => {
@@ -914,7 +949,7 @@ function configureFakeIp(config, profile, options) {
   });
   const direct = profile.routing.dnsResolverEnabled
     ? { ...config.dns.servers.find(server => server.tag === 'proxy-dns'), tag: 'direct-dns' }
-    : { type: 'udp', tag: 'direct-dns', server: '1.1.1.1' };
+    : config.dns.servers.find(server => server.tag === 'direct-dns');
   delete direct.detour;
   config.dns.servers = [direct, ...config.dns.servers.filter(server => server.tag !== 'direct-dns')];
   config.dns.servers.push({ type: 'fakeip', tag: 'fake-dns', inet4_range: '198.18.0.0/15', ...(options.ipv6 === true ? { inet6_range: '2001:2::/48' } : {}) });
@@ -982,8 +1017,7 @@ function configureKernelRouting(config) {
   tun.strict_route = false;
 }
 
-function configureFilteredFakeIp(config, profile) {
-  if (!profile.routing.dnsResolverEnabled) return;
+function configureFilteredFakeIp(config) {
   const ports = [1156, 12065, 12066];
   if (config.inbounds.some(inbound => ports.includes(inbound.listen_port))) {
     throw new Error('Локальный порт прокси занят проверкой DNS. Выберите другой порт прокси.');
@@ -1018,14 +1052,22 @@ function generateRouterConfig(input, options = {}) {
   if (!interfaces.length || interfaces.some((value) => !/^[a-zA-Z0-9_.-]{1,15}$/.test(value) || value === 'lo')) {
     throw new Error('Укажите LAN-устройства Linux, например br-lan.');
   }
-  const profile = validateConfig({ ...input, routing: { ...input.routing, trafficMode: 'tun', applicationRules: [] } });
+  const routing = { ...input.routing, trafficMode: 'tun', applicationRules: [] };
+  if (options.bootstrapDoH != null) routing.dnsBootstrapServers = bootstrapAddresses(options.bootstrapDoH);
+  const profile = validateConfig({ ...input, routing });
+  if (profile.routing.listenPort === 1155 || (profile.routing.listenPort >= 12061 && profile.routing.listenPort <= 12064)) {
+    throw new Error('Локальный порт прокси занят Bootstrap DoH. Выберите другой порт прокси.');
+  }
   const config = generateConfig(profile);
   const tun = config.inbounds.find((inbound) => inbound.type === 'tun');
+  delete tun.route_exclude_address; // The OpenWrt bootstrap process uses the auto_redirect output mark.
   // lo enables the native output chains too: router tools receive FakeIP from
   // dnsmasq just like LAN clients. The same positive set keeps other output direct.
   Object.assign(tun, { auto_redirect: true, stack: 'system', include_interface: [...interfaces, 'lo'] });
   if (options.ipv6 === true) tun.address.push('fdfe:dcba:9876::1/126');
   config.dns.strategy = options.ipv6 === true ? 'prefer_ipv4' : 'ipv4_only';
+  config.route.default_domain_resolver = { server: 'direct-dns', strategy: config.dns.strategy };
+  config.outbounds.find(outbound => outbound.tag === 'direct').domain_resolver = config.route.default_domain_resolver;
   config.dns.reverse_mapping = true;
   config.log = { level: profile.routing.enableDiagnostics ? 'info' : 'warn', timestamp: true };
   // The service adds a random secret to the runtime copy before starting.
@@ -1042,7 +1084,7 @@ function generateRouterConfig(input, options = {}) {
   for (const rule of config.route.rules) if (rule.action === 'sniff') rule.timeout = '1s';
   configureFakeIp(config, profile, options);
   configureDnsPool(config, profile, options);
-  configureFilteredFakeIp(config, profile);
+  configureFilteredFakeIp(config);
   configureKernelRouting(config);
   if (options.disableQuic === true) config.route.rules.splice(1, 0, { network: 'udp', port: 443, action: 'reject' });
   if (options.downloadListsViaProxy === true) {
@@ -1064,10 +1106,11 @@ function require(name) {
   return cache[name].exports;
 }
 const profile = require('./profile');
+const { bootstrapAddresses, legacyDoH } = require('./dns');
 const subscriptions = require('./subscription');
 const router = require('./openwrt-config');
-return { defaults: router.defaultRouterProfile, generate: router.generateRouterConfig,
+return { defaults: router.defaultRouterProfile, generate: router.generateRouterConfig, bootstrapAddresses, legacyDoH,
   validate: profile.validateConfig, presets: profile.PODKOP_PRESETS, normalizePresets: profile.normalizePresetIds, parseUri: profile.parseProxyUri,
   parseWireGuard: profile.parseWireGuardConfig, parseSubscription: subscriptions.parseSubscription,
-  mergeSubscription: subscriptions.mergeSubscription };
+  mergeSubscription: subscriptions.mergeSubscription, connectionIdentity: subscriptions.connectionIdentity };
 })());

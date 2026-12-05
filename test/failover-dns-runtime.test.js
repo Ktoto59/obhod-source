@@ -5,11 +5,15 @@ const os = require('node:os');
 const path = require('node:path');
 const net = require('node:net');
 const http = require('node:http');
+const https = require('node:https');
 const { once } = require('node:events');
-const { spawn } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
 const { generateConfig } = require('../shared/config-generator');
 const { parseProxyUri, parseWireGuardConfig } = require('../shared/profile');
 const binary = process.env.OBHOD_TEST_CORE || path.join(__dirname, '../windows/runtime/sing-box.exe');
+const openssl = process.platform === 'win32' && fs.existsSync('C:/Program Files/Git/usr/bin/openssl.exe')
+  ? 'C:/Program Files/Git/usr/bin/openssl.exe' : 'openssl';
+const hasOpenSSL = spawnSync(openssl, ['version'], { windowsHide: true }).status === 0;
 const listen = async server => { server.listen(0, '127.0.0.1'); await once(server, 'listening'); return server.address().port; };
 const close = server => new Promise(resolve => server.close(resolve));
 async function freePort() { const server = net.createServer(); const port = await listen(server); await close(server); return port; }
@@ -44,19 +48,26 @@ function dnsQuery(port, id) {
   });
 }
 
-test('generated failover DNS survives a failed primary and switching TCP-only HTTP tunnels', { skip: !fs.existsSync(binary), timeout: 20000 }, async () => {
+test('DoH survives switching TCP-only HTTP tunnels and fails closed when both are down', { skip: !fs.existsSync(binary) || !hasOpenSSL, timeout: 20000 }, async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'obhod-failover-dns-'));
   const sockets = new Set(), track = socket => { sockets.add(socket); socket.once('close', () => sockets.delete(socket)); };
-  const dns = net.createServer(socket => {
-    track(socket); let input = Buffer.alloc(0);
-    socket.on('data', data => {
-      input = Buffer.concat([input, data]);
-      if (input.length < 2 || input.length < input.readUInt16BE(0) + 2) return;
-      const packet = Buffer.from(input.subarray(2)); packet.writeUInt16BE(0x8180, 2); packet.writeUInt16BE(1, 6);
+  const key = path.join(directory, 'key.pem'), certificate = path.join(directory, 'certificate.pem');
+  const generated = spawnSync(openssl, ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+    '-subj', '/CN=dns.google', '-addext', 'subjectAltName=DNS:dns.google', '-keyout', key, '-out', certificate], { windowsHide: true });
+  assert.equal(generated.status, 0, generated.stderr?.toString());
+  const dns = https.createServer({ key: fs.readFileSync(key), cert: fs.readFileSync(certificate) }, async (request, response) => {
+      assert.equal(request.url, '/dns-query');
+      assert.equal(request.headers.host, 'dns.google');
+      assert.equal(request.socket.servername, 'dns.google');
+      const chunks = [];
+      for await (const chunk of request) chunks.push(chunk);
+      const packet = Buffer.concat(chunks);
+      packet.writeUInt16BE(0x8180, 2); packet.writeUInt16BE(1, 6);
       const answer = Buffer.concat([packet, Buffer.from([0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 203, 0, 113, 42])]);
-      const size = Buffer.alloc(2); size.writeUInt16BE(answer.length); socket.end(Buffer.concat([size, answer]));
-    });
+      response.writeHead(200, { 'content-type': 'application/dns-message' });
+      response.end(answer);
   });
+  dns.on('connection', track);
   const dnsPort = await listen(dns);
   const health = http.createServer((_request, response) => { response.writeHead(204); response.end(); });
   const healthPort = await listen(health);
@@ -69,7 +80,7 @@ test('generated failover DNS survives a failed primary and switching TCP-only HT
       if (index === 1 && !backupReady) { client.destroy(); return; }
       // Stand in for public DNS inside the local fixture. A direct fallback has
       // no such mapping, and private WireGuard DNS is never contacted.
-      const dnsRequest = request.url === '8.8.8.8:53';
+      const dnsRequest = request.url === '8.8.8.8:443';
       assert.ok(dnsRequest || request.url === `127.0.0.1:${healthPort}`, request.url);
       if (dnsRequest) counts[index]++;
       const upstream = net.connect(dnsRequest ? dnsPort : healthPort, '127.0.0.1', () => {
@@ -82,7 +93,7 @@ test('generated failover DNS survives a failed primary and switching TCP-only HT
     return proxy;
   });
   const ports = await Promise.all(proxies.map(listen));
-  let core;
+  let core, stderr = '';
   try {
     const a = parseWireGuardConfig('[Interface]\nPrivateKey = AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=\nAddress = 10.8.0.2/32\nDNS = 10.8.0.1\n[Peer]\nPublicKey = AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=\nEndpoint = 192.0.2.1:51820\nAllowedIPs = 0.0.0.0/0');
     const members = ports.map((port, i) => parseProxyUri(`http://127.0.0.1:${port}#${i}`));
@@ -90,14 +101,18 @@ test('generated failover DNS survives a failed primary and switching TCP-only HT
     const config = generateConfig({ tunnels:[a, ...members], routing:{ activeTunnelId:a.id, failoverEnabled:true,
       failoverTunnelIds:members.map(m => m.id), dnsResolverEnabled:false, controllerPort:controller,
       testUrl:`http://127.0.0.1:${healthPort}/health`, presetIds:[], localLists:[] } });
-    assert.deepEqual(config.dns.servers.find(s => s.tag === 'proxy-dns'), {tag:'proxy-dns', type:'tcp', server:'8.8.8.8', detour:'proxy'});
+    const resolver = config.dns.servers.find(s => s.tag === 'proxy-dns');
+    assert.equal(resolver.type, 'https');
+    assert.equal(resolver.detour, 'proxy');
+    resolver.tls.certificate_path = certificate;
     assert.equal(config.endpoints.length, 0, 'Unreachable WireGuard primary is outside the group');
     config.outbounds.find(o => o.tag === 'proxy').interval = '1s';
     config.inbounds = [{type:'direct', tag:'dns-test', listen:'127.0.0.1', listen_port:port}];
     config.route.rules.unshift({inbound:['dns-test'], action:'hijack-dns'});
     config.dns.rules.unshift({inbound:['dns-test'], action:'route', server:'proxy-dns', disable_cache:true});
     const file = path.join(directory, 'config.json'); fs.writeFileSync(file, JSON.stringify(config));
-    core = spawn(binary, ['run', '-c', file], {windowsHide:true, stdio:'ignore'});
+    core = spawn(binary, ['run', '-c', file], {windowsHide:true, stdio:['ignore','ignore','pipe']});
+    core.stderr.on('data', data => { stderr += data; });
     await waitFor(async () => await selected(controller) === `tunnel-${members[0].id}`);
     assert.equal(await dnsQuery(port, 0x4242), '203.0.113.42'); assert.ok(counts[0] > 0);
     backupReady = true;
@@ -111,6 +126,8 @@ test('generated failover DNS survives a failed primary and switching TCP-only HT
     await closedBackup;
     let answer = null; try { answer = await dnsQuery(port, 0x4244); } catch {}
     assert.equal(answer, null, 'All failed tunnels must not send DNS directly');
+  } catch (error) {
+    throw new Error(error.message + '\n' + stderr, { cause: error });
   } finally {
     if (core && core.exitCode === null && core.signalCode === null) { const exited = once(core, 'exit'); core.kill(); await exited; }
     for (const socket of sockets) socket.destroy();

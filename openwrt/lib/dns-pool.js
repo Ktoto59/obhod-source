@@ -1,4 +1,5 @@
 const net = require('node:net');
+const { BOOTSTRAP_HOSTS, pinnedDoH } = require('../../shared/dns');
 
 const POOLS = Object.freeze({ direct: 1153, proxy: 1154, bootstrap: 1155 });
 const LEAF_PORT = 12053;
@@ -19,19 +20,15 @@ function parseUpstream(value) {
   if (value.length > 2048 || /[\x00-\x20]/.test(value)) throw new Error('Адрес DNS содержит пробелы или слишком длинный.');
   let url;
   try {
-    const text = net.isIP(value) === 6 ? `udp://[${value}]` : /^[a-z]+:\/\//i.test(value) ? value : `udp://${value}`;
-    url = new URL(text);
-  } catch (_) { throw new Error('Неверный адрес DNS. Используйте IP, udp://, tcp://, tls:// или https://.'); }
+    url = new URL(value);
+  } catch (_) { throw new Error('Неверный адрес DNS. Используйте tls:// или https://.'); }
   const protocol = url.protocol.slice(0, -1);
-  if (!['udp', 'tcp', 'tls', 'https'].includes(protocol) || url.username || url.password || url.hash) {
-    throw new Error('DNS поддерживает UDP, TCP, TLS и HTTPS без логина, пароля и фрагмента URL.');
+  if (!['tls', 'https'].includes(protocol) || url.username || url.password || url.hash) {
+    throw new Error('Укажите DNS через TLS или HTTPS без логина, пароля и фрагмента URL.');
   }
   const server = url.hostname.replace(/^\[|\]$/g, '').toLowerCase();
-  if (!/^[a-z]+:\/\//i.test(value) && !net.isIP(server)) {
-    throw new Error('Для имени DNS-сервера укажите протокол, например tls://dns.example.com. Без протокола используйте IP.');
-  }
-  const port = Number(url.port || (protocol === 'https' ? 443 : protocol === 'tls' ? 853 : 53));
-  if (!server || (!net.isIP(server) && !/^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z0-9-]+\.?$/i.test(server)) || !Number.isInteger(port) || port < 1 || port > 65535) {
+  const port = Number(url.port || (protocol === 'https' ? 443 : 853));
+  if (!server || (!net.isIP(server) && !/^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z0-9-]+\.?$/i.test(server)) || !Number.isInteger(port) || port < 1 || port > 65535 || port === 53) {
     throw new Error('Укажите корректное имя или IP и порт DNS-сервера.');
   }
   if (protocol !== 'https' && ((url.pathname && url.pathname !== '/') || url.search)) {
@@ -51,13 +48,7 @@ function normalizeDnsPool(options, routing) {
   const list = entries(options.dnsUpstreams).map(parseUpstream);
   const upstreams = [...new Map(list.map(v => [JSON.stringify(v), v])).values()];
   if (upstreams.length < 2 || upstreams.length > 4) throw new Error('Для группы укажите от двух до четырёх разных DNS-серверов.');
-  let bootstrap = entries(options.dnsBootstrapServers || routing.dnsBootstrap);
-  try { bootstrap = [...new Set(bootstrap.map(ip => net.isIP(ip) === 6 ? new URL(`http://[${ip}]`).hostname.replace(/^\[|\]$/g, '') : ip))]; }
-  catch (_) { throw new Error('Bootstrap: укажите IP-адреса без имени интерфейса.'); }
-  if (!bootstrap.length || bootstrap.length > 4 || bootstrap.some(ip => !net.isIP(ip) || localAddress(ip))) {
-    throw new Error('Bootstrap: укажите от одного до четырёх IP-адресов, по одному в строке.');
-  }
-  return { mode, upstreams, bootstrap };
+  return { mode, upstreams };
 }
 
 function configureDnsPool(config, profile, options) {
@@ -67,18 +58,21 @@ function configureDnsPool(config, profile, options) {
     throw new Error('Локальный порт прокси занят группой DNS. Выберите другой порт прокси.');
   }
   const proxyTag = profile.routing.failoverEnabled ? 'proxy' : `tunnel-${profile.routing.activeTunnelId.replace(/[^a-z0-9_-]/gi, '_')}`;
-  const servers = config.dns.servers.filter(s => !['direct-dns', 'proxy-dns', 'bootstrap-dns'].includes(s.tag));
+  const servers = config.dns.servers.filter(s => !['direct-dns', 'proxy-dns'].includes(s.tag));
   const rules = [], inbounds = [];
   function leaf(group, index, upstream) {
     const tag = `dns-upstream-${group}-${index}`, inbound = `dns-leaf-${group}-${index}`;
-    const offset = group === 'direct' ? 0 : group === 'proxy' ? 4 : 8;
-    const dns = { tag, type: upstream.protocol, server: upstream.server, server_port: upstream.port,
+    const offset = group === 'direct' ? 0 : 4;
+    let dns = { tag, type: upstream.protocol, server: upstream.server, server_port: upstream.port,
       ...(group === 'proxy' ? { detour: proxyTag } : {}) };
     if (!net.isIP(upstream.server)) dns.domain_resolver = { server: 'bootstrap-dns', strategy: 'ipv4_only' };
     if (['https', 'tls'].includes(upstream.protocol)) {
       dns.tls = { enabled: true, ...(!net.isIP(upstream.server) ? { server_name: upstream.server } : {}) };
     }
     if (upstream.protocol === 'https') dns.path = upstream.path;
+    if (upstream.protocol === 'https' && upstream.port === 443 && upstream.path === '/dns-query' && Object.hasOwn(BOOTSTRAP_HOSTS, upstream.server)) {
+      dns = pinnedDoH(tag, upstream.server, dns.detour);
+    }
     servers.push(dns);
     inbounds.push({ type: 'direct', tag: inbound, listen: '127.0.0.1', listen_port: LEAF_PORT + offset + index });
     rules.push({ inbound: [inbound], action: 'route', server: tag, disable_cache: true });
@@ -87,20 +81,6 @@ function configureDnsPool(config, profile, options) {
     servers.push({ tag: `${group}-dns`, type: 'udp', server: '127.0.0.1', server_port: POOLS[group] });
     pool.upstreams.forEach((upstream, index) => leaf(group, index, upstream));
   }
-  if (pool.bootstrap.length === 1) servers.push({ tag: 'bootstrap-dns', type: 'udp', server: pool.bootstrap[0] });
-  else {
-    servers.push({ tag: 'bootstrap-dns', type: 'udp', server: '127.0.0.1', server_port: POOLS.bootstrap });
-    pool.bootstrap.forEach((ip, index) => servers.push({ tag: `dns-upstream-bootstrap-${index}`, type: 'udp', server: ip, server_port: 53 }));
-  }
-  // Infrastructure resolution must work before sing-box opens its inbounds.
-  // Client/direct resolution continues to use the encrypted upstream pool.
-  config.route.default_domain_resolver = { server: 'bootstrap-dns', strategy: 'ipv4_only' };
-  for (const outbound of [...config.outbounds, ...config.endpoints]) {
-    if (outbound.tag === 'direct') outbound.domain_resolver = { server: 'direct-dns', strategy: 'ipv4_only' };
-    else if (outbound.domain_resolver) outbound.domain_resolver.server = 'bootstrap-dns';
-  }
-  config.outbounds.push({ type: 'direct', tag: 'dns-infrastructure', domain_resolver: { server: 'bootstrap-dns', strategy: 'ipv4_only' } });
-  for (const set of config.route.rule_set) if (set.type === 'remote' && !options.downloadListsViaProxy) set.download_detour = 'dns-infrastructure';
   config.dns.servers = servers;
   config.dns.rules.unshift(...rules);
   config.inbounds.push(...inbounds);

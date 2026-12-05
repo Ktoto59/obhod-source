@@ -3,13 +3,13 @@ const path = require('node:path');
 const os = require('node:os');
 const net = require('node:net');
 const http = require('node:http');
-const dns = require('node:dns').promises;
 const { spawn, execFile } = require('node:child_process');
 const { promisify } = require('node:util');
 const { generateConfig, stringifyConfig, tunnelTag } = require('../../../shared/config-generator');
 const { DEFAULT_CONFIG, validateConnection } = require('../../../shared/profile');
 const { SystemProxy } = require('./system-proxy');
 const { RuleSetService } = require('./rule-set-service');
+const { listenBootstrap } = require('./bootstrap-dns');
 
 const execFileAsync = promisify(execFile);
 
@@ -61,35 +61,34 @@ class SingBoxService {
 
   async connectionInfo(profile) {
     if (!this.isRunning()) throw new Error('Сервис не запущен.');
+    profile = this.runningProfile || profile;
     const tunnel = await this.activeTunnel(profile);
     if (!tunnel) throw new Error('Не удалось определить активный сервер.');
     const host = ['wireguard', 'awg'].includes(tunnel.type) ? tunnel.endpointHost : tunnel.server;
+    const automatic = profile.routing.failoverEnabled === true;
+    const route = { tunnelId: tunnel.id, name: tunnel.name, type: tunnel.type, host,
+      ...(this.runningProfile || automatic ? { automatic } : {}) };
     const url = encodeURIComponent(profile.routing.testUrl || DEFAULT_CONFIG.routing.testUrl);
     const tag = encodeURIComponent(tunnelTag(tunnel));
     try {
-      const result = await this.requestJson(this.controllerPort, `/proxies/${tag}/delay?url=${url}&timeout=8000`, 12000);
-      const latency = Number(result.delay);
-      if (!Number.isInteger(latency) || latency < 0) throw new Error('Некорректное время ответа.');
-      return { tunnelId: tunnel.id, name: tunnel.name, type: tunnel.type, host, latency, available: true };
+      const result = automatic
+        ? (await this.requestJson(this.controllerPort, `/proxies/${tag}`, 3000)).history?.at(-1)
+        : await this.requestJson(this.controllerPort, `/proxies/${tag}/delay?url=${url}&timeout=8000`, 12000);
+      const latency = result?.delay;
+      const available = Number.isInteger(latency) && latency > 0;
+      return { ...route, latency: available ? latency : null, available, ...(automatic && !result ? { waiting: true } : {}) };
     } catch {
-      return { tunnelId: tunnel.id, name: tunnel.name, type: tunnel.type, host, latency: null, available: false };
+      return { ...route, latency: null, available: false };
     }
   }
 
   async testTunnel(input) {
     const tunnel = validateConnection(input);
     const host = ['wireguard', 'awg'].includes(tunnel.type) ? tunnel.endpointHost : tunnel.server;
-    let addresses;
-    try {
-      addresses = await dns.lookup(host, { all: true });
-    } catch {
-      throw new Error(`Не удалось найти сервер «${host}». Проверьте адрес и DNS.`);
-    }
-    if (!addresses.length) throw new Error('Не удалось определить IP-адрес сервера.');
     const result = await this.probeTunnel(tunnel);
     return {
       ok: true, latency: result.latency,
-      message: `${tunnel.type === 'wireguard' ? 'WireGuard' : (tunnel.type === 'awg' ? 'AmneziaWG' : tunnel.type.toUpperCase())}: соединение установлено через ${addresses[0].address}.`
+      message: `${tunnel.type === 'wireguard' ? 'WireGuard' : (tunnel.type === 'awg' ? 'AmneziaWG' : tunnel.type.toUpperCase())}: соединение установлено через ${host}.`
     };
   }
 
@@ -118,6 +117,7 @@ class SingBoxService {
     if (/authentication|unauthorized|status code 401|proxyconnect tcp.*407|status code 407/i.test(detail)) {
       return 'Прокси отклонил авторизацию. Проверьте имя пользователя и пароль.';
     }
+    if (/Bootstrap DoH|lookup .*server failure/i.test(detail)) return 'Bootstrap DoH не смог разрешить имя сервера туннеля. Проверьте доступность шифрованного DNS.';
     if (/Проверка вернула код 503.*delay test/is.test(detail)) {
       return 'Прокси не пропустил проверочный запрос. Проверьте адрес, порт, имя пользователя и пароль.';
     }
@@ -149,12 +149,13 @@ class SingBoxService {
     profile.routing.remoteLists = [];
     profile.routing.dnsResolverEnabled = false;
     profile.routing.enableDiagnostics = true;
-    const configuration = generateConfig(profile);
+    let runtimeOutput = '';
+    const bootstrap = await listenBootstrap(profile.routing, message => { runtimeOutput = message; });
+    const configuration = generateConfig(profile, { bootstrapPort: bootstrap.port });
     configuration.experimental = { clash_api: { external_controller: `127.0.0.1:${controllerPort}` } };
     configuration.route.final = tunnelTag(tunnel);
     fs.writeFileSync(configPath, JSON.stringify(configuration), { mode: 0o600 });
     let child;
-    let runtimeOutput = '';
     try {
       await execFileAsync(binary, ['check', '-c', configPath], { windowsHide: true, timeout: 15000 });
       child = spawn(binary, ['run', '-c', configPath], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -172,6 +173,7 @@ class SingBoxService {
       const combined = runtimeOutput ? new Error(`${error.message}\n${runtimeOutput}`) : error;
       throw new Error(this.explainProbeFailure(combined));
     } finally {
+      bootstrap.close();
       if (child && !child.killed) {
         child.kill();
         await Promise.race([
@@ -291,13 +293,21 @@ class SingBoxService {
     await this.versionInfo().catch(() => {});
     this.controllerPort = await this.findFreePort();
     const runtimeProfile = { ...prepared, routing: { ...prepared.routing, controllerPort: this.controllerPort } };
-    const configuration = stringifyConfig(runtimeProfile, false);
-    fs.mkdirSync(this.userDataPath, { recursive: true });
-    fs.writeFileSync(this.configPath, configuration, { mode: 0o600 });
-
+    const bootstrap = await listenBootstrap(runtimeProfile.routing, message => {
+      this.lastError = message;
+      this.emit('error', message);
+    }, () => {
+      if (!this.lastError?.startsWith('Bootstrap DoH:')) return;
+      this.lastError = null;
+      this.emit('status', 'Bootstrap DoH снова доступен.');
+    });
     try {
+      const configuration = stringifyConfig(runtimeProfile, false, { bootstrapPort: bootstrap.port });
+      fs.mkdirSync(this.userDataPath, { recursive: true });
+      fs.writeFileSync(this.configPath, configuration, { mode: 0o600 });
       await execFileAsync(binary, ['check', '-c', this.configPath], { windowsHide: true, timeout: 15000 });
     } catch (error) {
+      bootstrap.close();
       const detail = error.stderr || error.stdout || error.message;
       throw new Error(`sing-box отклонил конфигурацию: ${String(detail).slice(0, 1200)}`);
     }
@@ -307,15 +317,19 @@ class SingBoxService {
       stdio: ['ignore', 'pipe', 'pipe']
     });
     this.process = child;
+    this.runningProfile = runtimeProfile;
     child.stdout.on('data', (data) => this.handleEngineOutput(data));
     child.stderr.on('data', (data) => this.handleEngineOutput(data));
     child.on('error', (error) => {
+      bootstrap.close();
       this.lastError = error.message;
       this.emit('error', error.message);
     });
     child.on('exit', async (code) => {
+      bootstrap.close();
       const unexpectedExit = !this.stopping;
       this.process = null;
+      this.runningProfile = null;
       this.startedAt = null;
       this.controllerPort = null;
       await this.proxy.restore().catch(() => {});
@@ -359,6 +373,7 @@ class SingBoxService {
         ]);
         if (this.process) child.kill('SIGKILL');
         this.process = null;
+        this.runningProfile = null;
         this.startedAt = null;
       }
       await this.proxy.restore();

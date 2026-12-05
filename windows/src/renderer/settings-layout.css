@@ -41,3 +41,36 @@ html:has(.app-shell.home-active), body:has(.app-shell.home-active) { height: 100
   #view-home.has-update-banner .tunnel-visual { width: 146px; height: 146px; }
   .app-shell.home-active > main { padding-top: 24px; padding-bottom: 20px; }
 }
+.subscription-panel {
+  border-bottom: 1px solid var(--line);
+  display: grid;
+  gap: 8px;
+  justify-items: start;
+  margin-bottom: 14px;
+  padding-bottom: 14px;
+}
+
+.subscription-panel h3,
+.subscription-panel p {
+  margin: 0;
+}
+
+.subscription-panel h3 {
+  font-size: 14px;
+}
+
+.subscription-panel .panel-title {
+  margin-bottom: 0;
+}
+
+.subscription-panel #subscriptionSettings:not([hidden]) {
+  display: grid;
+  gap: 10px;
+  width: 100%;
+}
+
+.subscription-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}

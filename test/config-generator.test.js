@@ -43,16 +43,18 @@ test('failover DNS never inherits a WireGuard resolver from an unavailable prima
       ...appConfig.routing, failoverEnabled: true, failoverTunnelIds: members.map(m => m.id), dnsResolverEnabled: false
     } };
     const config = generateConfig(input);
-    assert.deepEqual(config.dns.servers.find(s => s.tag === 'proxy-dns'), {
-      tag: 'proxy-dns', type: 'tcp', server: '8.8.8.8', detour: 'proxy'
-    });
+    const dns = config.dns.servers.find(s => s.tag === 'proxy-dns');
+    assert.equal(dns.type, 'https');
+    assert.equal(dns.server, '8.8.8.8');
+    assert.equal(dns.detour, 'proxy');
+    assert.equal(dns.headers.Host, 'dns.google');
     assert.deepEqual(config.outbounds.find(o => o.tag === 'proxy').outbounds, members.map(m => `tunnel-${m.id}`));
-    for (const outbound of [...config.outbounds, ...config.endpoints].filter(o => o.domain_resolver)) {
-      assert.equal(outbound.domain_resolver.server, 'direct-dns', 'proxy host bootstrap cannot depend on failover DNS');
+    for (const outbound of [...config.outbounds, ...config.endpoints].filter(o => o.domain_resolver && o.tag !== 'direct')) {
+      assert.equal(outbound.domain_resolver.server, 'bootstrap-dns');
     }
   }
   const fixed = generateConfig({ ...appConfig, tunnels: [a] });
-  assert.equal(fixed.dns.servers.find(s => s.tag === 'proxy-dns').server, '10.8.0.1');
+  assert.equal(fixed.dns.servers.find(s => s.tag === 'proxy-dns').server, '8.8.8.8');
 });
 
 test('normalizes structured routing configuration', () => {
@@ -204,7 +206,7 @@ test('normalizes DNS resolver settings', () => {
   assert.equal(value.routing.dnsResolverEnabled, true);
   assert.equal(value.routing.dnsProtocol, 'https');
   assert.equal(value.routing.dnsServer, 'dns.google');
-  assert.equal(value.routing.dnsBootstrap, '8.8.8.8');
+  assert.deepEqual(value.routing.dnsBootstrapServers, ['8.8.8.8', '1.1.1.1', '1.0.0.1', '8.8.4.4']);
   assert.equal(value.routing.dnsPath, '/dns-query');
   assert.equal(value.routing.dnsTtl, 300);
 });
@@ -222,7 +224,7 @@ test('routes selected-domain DNS through the configured resolver', () => {
   const config = generateConfig(input);
   const bootstrap = config.dns.servers.find((item) => item.tag === 'bootstrap-dns');
   const resolver = config.dns.servers.find((item) => item.tag === 'proxy-dns');
-  assert.deepEqual(bootstrap, { tag: 'bootstrap-dns', type: 'udp', server: '77.88.8.8' });
+  assert.deepEqual(bootstrap, { tag: 'bootstrap-dns', type: 'tcp', server: '127.0.0.1', server_port: 1155 });
   assert.equal(resolver.type, 'tls');
   assert.equal(resolver.server, 'p2.freedns.controld.com');
   assert.equal(resolver.detour, 'tunnel-wg-main');
@@ -287,6 +289,7 @@ test('generates a selective Windows TUN inbound', () => {
   assert.deepEqual(tun.address, ['172.19.0.1/30']);
   assert.equal(tun.auto_route, true);
   assert.equal(tun.strict_route, true);
+  assert.deepEqual(tun.route_exclude_address, ['1.1.1.1/32', '1.0.0.1/32', '8.8.8.8/32', '8.8.4.4/32']);
   assert.equal(config.route.auto_detect_interface, true);
   assert.equal(config.route.final, 'direct');
   assert.equal(config.inbounds.some((item) => item.type === 'mixed'), true);

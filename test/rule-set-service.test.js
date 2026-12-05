@@ -10,7 +10,7 @@ test('downloads and converts a plain online domain list', async () => {
   const originalFetch = global.fetch;
   global.fetch = async () => new Response('example.com\n// comment\nsub.example.org\ninvalid value\n');
   try {
-    const service = new RuleSetService(directory, () => {});
+    const service = new RuleSetService(directory, () => {}, global.fetch);
     const input = { routing: { updateInterval: '12h', remoteLists: [
       { id: 'plain', name: 'Plain', enabled: true, url: 'https://example.com/list.txt', kind: 'domains' }
     ] } };
@@ -32,7 +32,7 @@ test('downloads presets before sing-box starts and reuses the local copy', async
     return new Response(new Uint8Array([0x53, 0x52, 0x53]));
   };
   try {
-    const service = new RuleSetService(directory, () => {});
+    const service = new RuleSetService(directory, () => {}, global.fetch);
     const input = { routing: { updateInterval: '12h', presetIds: ['discord'], remoteLists: [] } };
     const first = await service.prepare(input);
     const second = await service.prepare(input);

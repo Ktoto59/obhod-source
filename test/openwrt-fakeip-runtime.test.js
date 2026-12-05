@@ -93,6 +93,8 @@ test('FakeIP keeps TCP/UDP on the selected tunnel without SNI and preserves name
     config.inbounds = [{ type: 'mixed', tag: 'mixed-in', listen: '127.0.0.1', listen_port: port }, { type: 'direct', tag: 'dns-in', listen: '127.0.0.1', listen_port: dnsIn }];
     config.experimental = { cache_file: { ...config.experimental.cache_file, path: path.join(directory, 'cache.db') } };
     config.dns.servers = config.dns.servers.map(s => s.type === 'fakeip' ? s : { type: 'udp', tag: s.tag, server: '127.0.0.1', server_port: dnsPort });
+    // The filter's wire behavior is exercised with ucode in the OpenWrt suite.
+    for (const rule of config.dns.rules) if (rule.server === 'filtered-fake-dns') rule.server = 'fake-dns';
     const filename = path.join(directory, 'config.json'); fs.writeFileSync(filename, JSON.stringify(config));
     stderr = ''; child = spawn(binary, ['run', '-c', filename], { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
     child.stderr.on('data', data => { stderr += data; });

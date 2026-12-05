@@ -1,6 +1,6 @@
 const fs = require('node:fs');
 
-async function applyImport({ store, recovery, service, candidate }) {
+async function applyImport({ store, recovery, service, candidate, subscription }) {
   const previous = store.load();
   // Check before touching either the profile or the active connection.
   if (candidate.tunnels.length) await service.checkProfile(candidate);
@@ -14,7 +14,7 @@ async function applyImport({ store, recovery, service, candidate }) {
   }
   try {
     await recovery.stop();
-    const profile = store.save(candidate);
+    const profile = store.save(candidate, subscription);
     if (wasRunning && profile.tunnels.length) await recovery.start(profile);
     return { profile, status: service.status(), checkpoint: Boolean(original) };
   } catch {

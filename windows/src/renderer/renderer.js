@@ -35,13 +35,13 @@ const INCLUDED_IN_RUSSIA_INSIDE = new Set([
 ]);
 
 const DNS_PRESETS = Object.freeze({
-  cloudflare: { plain: '1.1.1.1', tls: 'one.one.one.one', https: ['cloudflare-dns.com', '/dns-query'], bootstrap: '1.1.1.1' },
-  google: { plain: '8.8.8.8', tls: 'dns.google', https: ['dns.google', '/dns-query'], bootstrap: '8.8.8.8' },
-  quad9: { plain: '9.9.9.9', tls: 'dns.quad9.net', https: ['dns.quad9.net', '/dns-query'], bootstrap: '9.9.9.9' },
-  'quad9-unfiltered': { plain: '9.9.9.10', tls: 'dns10.quad9.net', https: ['dns10.quad9.net', '/dns-query'], bootstrap: '9.9.9.10' },
-  adguard: { plain: '94.140.14.14', tls: 'dns.adguard-dns.com', https: ['dns.adguard-dns.com', '/dns-query'], bootstrap: '94.140.14.14' },
-  controld: { plain: '76.76.2.0', tls: 'p0.freedns.controld.com', https: ['freedns.controld.com', '/p0'], bootstrap: '76.76.2.0' },
-  'controld-ads': { plain: '76.76.2.2', tls: 'p2.freedns.controld.com', https: ['freedns.controld.com', '/p2'], bootstrap: '76.76.2.2' }
+  cloudflare: { tls: 'one.one.one.one', https: ['cloudflare-dns.com', '/dns-query'] },
+  google: { tls: 'dns.google', https: ['dns.google', '/dns-query'] },
+  quad9: { tls: 'dns.quad9.net', https: ['dns.quad9.net', '/dns-query'] },
+  'quad9-unfiltered': { tls: 'dns10.quad9.net', https: ['dns10.quad9.net', '/dns-query'] },
+  adguard: { tls: 'dns.adguard-dns.com', https: ['dns.adguard-dns.com', '/dns-query'] },
+  controld: { tls: 'p0.freedns.controld.com', https: ['freedns.controld.com', '/p0'] },
+  'controld-ads': { tls: 'p2.freedns.controld.com', https: ['freedns.controld.com', '/p2'] }
 });
 
 const activeTunnelField = $('activeTunnel').closest('label');
@@ -267,16 +267,16 @@ async function updateLatency() {
     const result = await window.obhod.connectionInfo(config);
     $('homeTunnel').textContent = result.name;
     $('homeTunnel').title = result.name;
-    $('homeProtocol').textContent = config.routing.failoverEnabled
+    $('homeProtocol').textContent = (result.automatic ?? config.routing.failoverEnabled)
       ? `${protocolTitle(result.type)} · выбран автоматически` : protocolTitle(result.type);
     $('sideTunnel').textContent = result.name;
     const available = result.available !== false && Number.isInteger(result.latency);
-    $('homeLatency').textContent = available ? `${result.latency} мс` : 'Нет ответа';
+    $('homeLatency').textContent = available ? `${result.latency} мс` : result.waiting ? 'Ждём замер' : 'Нет ответа';
     $('homeLatencyDetail').textContent = available
       ? 'Контрольный HTTPS-запрос прошёл через маршрут'
-      : 'Контрольный адрес не ответил через маршрут';
+      : result.waiting ? 'Ожидаем штатную проверку автовыбора' : 'Контрольный адрес не ответил через маршрут';
     $('homeHealthCard').classList.toggle('available', available);
-    $('homeHealthCard').classList.toggle('unavailable', !available);
+    $('homeHealthCard').classList.toggle('unavailable', !available && !result.waiting);
   } catch {
     $('homeLatency').textContent = 'Нет данных';
     $('homeLatencyDetail').textContent = 'Не удалось проверить активный маршрут';
@@ -355,6 +355,7 @@ function makeTunnelCard(tunnel) {
   }
   const name = document.createElement('b'); name.textContent = tunnel.name;
   const protocol = document.createElement('small'); protocol.className = 'protocol-label'; protocol.textContent = protocolTitle(tunnel.type);
+  if (config.subscriptionIds?.includes(tunnel.id)) protocol.textContent += ' · Подписка';
   const endpoint = document.createElement('small'); endpoint.textContent = `${tunnel.endpointHost || tunnel.server}:${tunnel.endpointPort || tunnel.serverPort}`;
   card.append(name, protocol, endpoint);
   card.addEventListener('click', () => openTunnelEditor(tunnel.id));
@@ -468,6 +469,7 @@ function renderProtocolFields(type) {
 
 function openTunnelEditor(id = null, imported = null) {
   const tunnel = imported || config.tunnels.find((item) => item.id === id) || emptyTunnel();
+  const managed = config.subscriptionIds?.includes(id) === true;
   editingTunnelId = id;
   creatingTunnel = !id;
   $('tunnelType').value = tunnel.type || 'wireguard';
@@ -480,6 +482,10 @@ function openTunnelEditor(id = null, imported = null) {
     ? 'Создаётся отдельный профиль — существующие подключения не изменятся.'
     : 'Изменения будут сохранены в этом подключении.';
   $('tunnelEditorMode').textContent = creatingTunnel ? 'НОВЫЙ' : 'СОХРАНЁН';
+  if (managed) {
+    $('tunnelEditorHint').textContent = 'Параметры загружаются из подписки.';
+    $('tunnelEditorMode').textContent = 'ПОДПИСКА';
+  }
   $('tunnelName').value = tunnel.name;
   $('tunnelAddresses').value = (tunnel.addresses || []).join(', ');
   $('tunnelPrivateKey').value = tunnel.privateKey || '';
@@ -522,7 +528,9 @@ function openTunnelEditor(id = null, imported = null) {
   $('proxyIdleCheck').value = tunnel.idleSessionCheckInterval || '30s';
   $('proxyIdleTimeout').value = tunnel.idleSessionTimeout || '30s';
   $('proxyMinIdle').value = tunnel.minIdleSession || 0;
-  $('deleteTunnel').hidden = !id;
+  $('tunnelEditorFields').inert = managed;
+  $('saveTunnel').hidden = managed;
+  $('deleteTunnel').hidden = !id || managed;
   $('tunnelTestResult').hidden = true;
   renderTunnels();
 }
@@ -900,7 +908,7 @@ function renderRoutingSettings() {
   $('dnsResolverEnabled').checked = config.routing.dnsResolverEnabled === true;
   $('dnsProtocol').value = config.routing.dnsProtocol || 'tls';
   $('dnsServer').value = config.routing.dnsServer || 'one.one.one.one';
-  $('dnsBootstrap').value = config.routing.dnsBootstrap || '1.1.1.1';
+  $('dnsBootstrap').value = (config.routing.dnsBootstrapServers || ['1.1.1.1', '1.0.0.1', '8.8.8.8', '8.8.4.4']).join(', ');
   $('dnsPath').value = config.routing.dnsPath || '/dns-query';
   $('dnsTtl').value = config.routing.dnsTtl || 60;
   $('dnsPreset').value = detectDnsPreset();
@@ -943,21 +951,20 @@ function renderDnsResolverState() {
   $('dnsResolverStatus').classList.toggle('online', enabled);
   document.querySelector('.dns-resolver-panel').classList.toggle('enabled', enabled);
   $('dnsPathLabel').hidden = !isHttps;
-  for (const id of ['dnsPreset', 'dnsProtocol', 'dnsServer', 'dnsBootstrap', 'dnsPath', 'dnsTtl', 'testDns']) $(id).disabled = !enabled;
+  for (const id of ['dnsPreset', 'dnsProtocol', 'dnsServer', 'dnsPath', 'dnsTtl', 'testDns']) $(id).disabled = !enabled;
 }
 
 function dnsPresetValues(name, protocol = $('dnsProtocol').value) {
   const preset = DNS_PRESETS[name];
   if (!preset) return null;
-  if (protocol === 'https') return { server: preset.https[0], path: preset.https[1], bootstrap: preset.bootstrap };
-  return { server: protocol === 'tls' ? preset.tls : preset.plain, path: '/dns-query', bootstrap: preset.bootstrap };
+  if (protocol === 'https') return { server: preset.https[0], path: preset.https[1] };
+  return { server: preset.tls, path: '/dns-query' };
 }
 
 function applyDnsPreset() {
   const values = dnsPresetValues($('dnsPreset').value);
   if (!values) return;
   $('dnsServer').value = values.server;
-  $('dnsBootstrap').value = values.bootstrap;
   $('dnsPath').value = values.path;
   $('dnsTestResult').textContent = 'Настройки изменены — можно проверить задержку';
   $('dnsTestResult').className = 'dns-test-result';
@@ -968,7 +975,7 @@ function detectDnsPreset() {
   const protocol = $('dnsProtocol').value;
   for (const name of Object.keys(DNS_PRESETS)) {
     const values = dnsPresetValues(name, protocol);
-    if (values.server === $('dnsServer').value && values.bootstrap === $('dnsBootstrap').value
+    if (values.server === $('dnsServer').value
       && (protocol !== 'https' || values.path === $('dnsPath').value)) return name;
   }
   return 'custom';
@@ -1033,12 +1040,13 @@ $('runDiagnostics').addEventListener('click', () => guarded(async () => {
     log(`Ядро: ${version}`, 'status');
     const dnsResult = await window.obhod.testDns({
       protocol: config.routing.dnsProtocol, server: config.routing.dnsServer,
-      bootstrap: config.routing.dnsBootstrap, path: config.routing.dnsPath
+      bootstrapServers: config.routing.dnsBootstrapServers, path: config.routing.dnsPath
     });
     log(`DNS: ${dnsResult.latency} мс, ответ от ${dnsResult.address}`, 'status');
     if (running) {
       const route = await window.obhod.connectionInfo(config);
-      log(`Маршрут: ${route.name} (${protocolTitle(route.type)}), сервер ${route.host}, задержка ${route.latency ?? 'нет ICMP'} мс`, 'status');
+      const latency = route.latency == null ? 'замера пока нет' : `${route.latency} мс`;
+      log(`Маршрут: ${route.name} (${protocolTitle(route.type)}), сервер ${route.host}, ${latency}`, 'status');
       await updatePublicIp();
       log(`Внешний IP системы: ${publicIp || 'не определён'}`, 'status');
     } else {
@@ -1122,6 +1130,88 @@ $('deleteTunnel').addEventListener('click', () => guarded(async () => {
   editingTunnelId = null; await persist('Туннель удалён'); openTunnelEditor(config.tunnels[0]?.id || null);
 }));
 $('importTunnel').addEventListener('click', () => $('tunnelFile').click());
+
+function renderSubscription(status) {
+  const { subscription, busy, pending } = status;
+  $('subscriptionSettings').hidden = !subscription;
+  $('openSubscription').hidden = Boolean(subscription);
+  $('openSubscription').disabled = busy;
+  for (const id of ['subscriptionInterval', 'refreshSubscription', 'detachSubscription', 'attachSubscription', 'subscriptionUrl']) {
+    $(id).disabled = busy;
+  }
+  if (!subscription) return;
+  $('subscriptionHost').textContent = `${subscription.host} · серверов: ${subscription.count}`;
+  $('subscriptionInterval').value = String(subscription.interval);
+  const date = value => new Date(value).toLocaleString();
+  const details = [];
+  if (busy) details.push('Обновляем список…');
+  else if (subscription.checkedAt) details.push(`${subscription.failed ? 'Ошибка обновления' : 'Список проверен'} · ${date(subscription.checkedAt)}`);
+  if (subscription.nextAt && !busy) details.push(`Следующая проверка · ${date(subscription.nextAt)}`);
+  if (pending) details.push('Новый список будет загружен при следующем запуске Обхода.');
+  $('subscriptionStatus').textContent = details.join(' · ');
+}
+
+async function updateSubscriptionView(status) {
+  renderSubscription(status);
+  const revision = status.subscription?.revision || '';
+  if (!config || revision === (config.subscriptionRevision || '')) return;
+  const saved = await window.obhod.loadProfile();
+  if (saved.subscriptionRevision === config.subscriptionRevision) return;
+  const editingManaged = config.subscriptionIds?.includes(editingTunnelId);
+  const selected = routingSaveDirty ? $('activeTunnel').value : saved.routing.activeTunnelId;
+  const group = routingSaveDirty
+    ? new Set([...document.querySelectorAll('#failoverTunnels input:checked')].map(input => input.value))
+    : null;
+  config = { ...config, tunnels: saved.tunnels, subscriptionIds: saved.subscriptionIds,
+    subscriptionRevision: saved.subscriptionRevision, routing: {
+      ...config.routing, activeTunnelId: saved.routing.activeTunnelId, failoverEnabled: saved.routing.failoverEnabled,
+      failoverTunnelIds: saved.routing.failoverTunnelIds
+    } };
+  if (editingManaged) openTunnelEditor(saved.tunnels.find(item => item.id === editingTunnelId)?.id || saved.tunnels[0]?.id);
+  else renderTunnels();
+  if (group) {
+    if ([...$('activeTunnel').options].some(option => option.value === selected)) $('activeTunnel').value = selected;
+    for (const input of document.querySelectorAll('#failoverTunnels input')) input.checked = group.has(input.value);
+    updateFailoverSelectionCount();
+  }
+}
+
+window.obhod.onSubscriptionEvent(status => guarded(() => updateSubscriptionView(status)));
+$('openSubscription').addEventListener('click', () => {
+  $('subscriptionError').hidden = true;
+  $('subscriptionDialog').showModal();
+});
+$('subscriptionDialog').addEventListener('close', () => { $('subscriptionUrl').value = ''; });
+$('subscriptionDialog').addEventListener('cancel', event => {
+  if ($('attachSubscription').disabled) event.preventDefault();
+});
+$('subscriptionForm').addEventListener('submit', async event => {
+  event.preventDefault();
+  const source = $('subscriptionUrl').value;
+  const button = $('attachSubscription');
+  if (button.disabled) return;
+  button.disabled = true;
+  const cancelButtons = $('subscriptionForm').querySelectorAll('[value="cancel"]');
+  for (const cancel of cancelButtons) cancel.disabled = true;
+  $('subscriptionError').hidden = true;
+  try {
+    await window.obhod.attachSubscription(source);
+    $('subscriptionDialog').close();
+  } catch (error) {
+    $('subscriptionError').textContent = cleanErrorMessage(error);
+    $('subscriptionError').hidden = false;
+  } finally {
+    button.disabled = false;
+    for (const cancel of cancelButtons) cancel.disabled = false;
+  }
+});
+$('refreshSubscription').addEventListener('click', () => guarded(() => window.obhod.refreshSubscription()));
+$('detachSubscription').addEventListener('click', () => guarded(() => window.obhod.detachSubscription()));
+$('subscriptionInterval').addEventListener('change', () => guarded(async () => {
+  try { await window.obhod.setSubscriptionInterval(Number($('subscriptionInterval').value)); }
+  finally { renderSubscription(await window.obhod.subscriptionStatus()); }
+}));
+
 function renderProxyImportType() {
   const subscription = $('proxyImportType').value === 'subscription';
   $('proxyUriLabel').textContent = subscription ? 'URL подписки или список подключений' : 'Ссылка подключения';
@@ -1260,7 +1350,7 @@ $('saveRouting').addEventListener('click', () => guarded(async () => {
   config.routing.dnsResolverEnabled = $('dnsResolverEnabled').checked;
   config.routing.dnsProtocol = $('dnsProtocol').value;
   config.routing.dnsServer = $('dnsServer').value.trim();
-  config.routing.dnsBootstrap = $('dnsBootstrap').value.trim();
+  config.routing.dnsBootstrapServers = $('dnsBootstrap').value.split(/[\s,]+/).filter(Boolean);
   config.routing.dnsPath = $('dnsPath').value.trim();
   config.routing.dnsTtl = Number($('dnsTtl').value);
   applyingRules = running;
@@ -1337,7 +1427,7 @@ $('testDns').addEventListener('click', async () => {
     const result = await window.obhod.testDns({
       protocol: $('dnsProtocol').value,
       server: $('dnsServer').value.trim(),
-      bootstrap: $('dnsBootstrap').value.trim(),
+      bootstrapServers: $('dnsBootstrap').value.trim(),
       path: $('dnsPath').value.trim()
     });
     resultBox.className = 'dns-test-result success';
@@ -1381,6 +1471,7 @@ $('powerButton').addEventListener('click', () => guarded(async () => {
     ruleStatus = status.ruleStatus || null;
     setRunning(status.running);
     renderSummary();
+        renderSubscription(await window.obhod.subscriptionStatus());
   }
   finally { setConnecting(false); $('powerButton').disabled = false; }
 }));
@@ -1396,7 +1487,10 @@ window.obhod.onEngineEvent((event) => {
       renderSummary();
     });
   }
-  if (event.type === 'status' && /останов|выключен/i.test(event.message) && !applyingRules) setRunning(false);
+  if (event.type === 'status' && /останов|выключен/i.test(event.message) && !applyingRules) {
+    setRunning(false);
+    guarded(async () => renderSubscription(await window.obhod.subscriptionStatus()));
+  }
 });
 
 function showOnboardingStep(step) {
@@ -1530,14 +1624,16 @@ $('autoCheckUpdates').addEventListener('change', () => guarded(async () => {
 }));
 
 guarded(async () => {
-  const [loadedConfig, loadedCatalog, version, loadedUpdateState] = await Promise.all([
-    window.obhod.loadProfile(), window.obhod.presets(), window.obhod.appVersion(), window.obhod.updateStatus()
+  const [loadedConfig, loadedCatalog, version, loadedUpdateState, loadedSubscription] = await Promise.all([
+    window.obhod.loadProfile(), window.obhod.presets(), window.obhod.appVersion(), window.obhod.updateStatus(),
+    window.obhod.subscriptionStatus()
   ]);
   config = loadedConfig;
   presetCatalog = loadedCatalog;
   $('appVersion').textContent = `v${version}`;
   $('autoCheckUpdates').checked = config.routing.autoCheckUpdates !== false;
   renderUpdateState(loadedUpdateState);
+  await updateSubscriptionView(loadedSubscription);
   const status = await window.obhod.status();
   running = status.running;
   serviceStartedAt = status.startedAt || null;

@@ -1,7 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const dgram = require('node:dgram');
-const { inspectResponse, makeQuery, testDnsLatency } = require('../windows/src/main/dns-latency');
+const { exchangeBootstrap, inspectResponse, makeQuery, queryHttps, resolveServer, testDnsLatency } = require('../windows/src/main/dns-latency');
+const { BOOTSTRAP_HOSTS } = require('../shared/dns');
 
 function answerFor(query, address = [93, 184, 216, 34]) {
   const headerAndQuestion = Buffer.from(query);
@@ -20,35 +20,47 @@ test('builds a DNS query and validates its response', () => {
   assert.equal(inspectResponse(response, query.id, true), '93.184.216.34');
 });
 
-test('measures a real UDP DNS response', async () => {
-  const server = dgram.createSocket('udp4');
-  server.on('message', (message, remote) => server.send(answerFor(message), remote.port, remote.address));
-  await new Promise((resolve) => server.bind(0, '127.0.0.1', resolve));
-  try {
-    const result = await testDnsLatency({ protocol: 'udp', server: '127.0.0.1', bootstrap: '1.1.1.1' }, {
-      port: server.address().port, timeout: 1000
-    });
-    assert.equal(result.address, '127.0.0.1');
-    assert.equal(result.protocol, 'udp');
-    assert.ok(result.latency >= 1);
-  } finally {
-    server.close();
+test('rejects plaintext diagnostics before contacting the server', async () => {
+  for (const protocol of ['udp', 'tcp']) {
+    await assert.rejects(testDnsLatency({ protocol, server: '127.0.0.1' }), /DoH или DoT/);
   }
 });
 
-test('DNS loss times out and a subsequent check succeeds after recovery', async () => {
-  const server = dgram.createSocket('udp4');
-  let responding = false;
-  server.on('message', (message, remote) => {
-    if (responding) server.send(answerFor(message), remote.port, remote.address);
-  });
-  await new Promise((resolve) => server.bind(0, '127.0.0.1', resolve));
-  const settings = { protocol: 'udp', server: '127.0.0.1', bootstrap: '1.1.1.1' };
-  try {
-    await assert.rejects(testDnsLatency(settings, { port: server.address().port, timeout: 100 }), /не ответил/);
-    responding = true;
-    assert.ok((await testDnsLatency(settings, { port: server.address().port, timeout: 1000 })).latency >= 1);
-  } finally {
-    server.close();
-  }
+test('bootstrap retries timeout, TLS failure and a zero address, with no provider fallback', async () => {
+  const query = makeQuery('vpn.example');
+  const calls = [];
+  const exchange = async (host, ip, path, packet, id, timeout) => {
+    calls.push(ip);
+    assert.equal(host, BOOTSTRAP_HOSTS[ip]);
+    assert.equal(path, '/dns-query');
+    assert.equal(timeout, 20);
+    assert.equal(id, query.id);
+    if (ip === '1.1.1.1') throw new Error('timeout');
+    if (ip === '1.0.0.1') throw new Error('TLS certificate');
+    return answerFor(packet, ip === '8.8.8.8' ? [0, 0, 0, 0] : [93, 184, 216, 34]);
+  };
+  const addresses = Object.keys(BOOTSTRAP_HOSTS);
+  const answer = await exchangeBootstrap(query.packet, addresses, 20, exchange);
+  assert.equal(inspectResponse(answer, query.id, true), '93.184.216.34');
+  assert.deepEqual(calls, addresses);
+  await assert.rejects(exchangeBootstrap(query.packet, addresses.slice(0, 3), 20, exchange), /все серверы недоступны/);
+  assert.equal(inspectResponse(answerFor(query.packet, [0, 0, 0, 0]), query.id), true);
+});
+
+test('live TLS-verified DoH exchanges to the four fixed IPs', { skip: !process.env.OBHOD_TEST_LIVE_DOH }, async () => {
+  await Promise.all(Object.entries(BOOTSTRAP_HOSTS).map(async ([ip, host]) => {
+    const query = makeQuery('example.com');
+    const answer = await queryHttps(host, ip, '/dns-query', query.packet, query.id, 5000);
+    assert.ok(inspectResponse(answer, query.id, true), ip);
+  }));
+});
+
+test('live Control D p2 DoH keeps its filtering answer', { skip: !process.env.OBHOD_TEST_LIVE_DOH }, async () => {
+  const host = 'freedns.controld.com';
+  const ip = await resolveServer(host);
+  const query = makeQuery('doubleclick.net');
+  const answer = await queryHttps(host, ip, '/p2', query.packet, query.id);
+  assert.equal(inspectResponse(answer, query.id), true);
+  assert.equal(answer.readUInt16BE(6), 1);
+  assert.deepEqual([...answer.subarray(-4)], [0, 0, 0, 0]);
 });
