@@ -1,7 +1,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=obhod
-PKG_VERSION:=0.1.20
+PKG_VERSION:=0.1.21
 PKG_RELEASE:=1
 PKG_LICENSE:=Apache-2.0
 PKGARCH:=all
@@ -27,6 +27,7 @@ define Package/obhod/install
 	chmod 700 $(1)/etc/obhod
 	$(INSTALL_CONF) ./files/etc/config/obhod $(1)/etc/config/obhod
 	$(INSTALL_BIN) ./files/etc/init.d/obhod $(1)/etc/init.d/obhod
+	$(INSTALL_BIN) ./files/etc/init.d/obhod-subscriptions $(1)/etc/init.d/obhod-subscriptions
 	$(INSTALL_DIR) $(1)/usr/libexec/obhod $(1)/usr/libexec/rpcd
 	$(INSTALL_BIN) ./files/usr/libexec/obhod/* $(1)/usr/libexec/obhod/
 	$(INSTALL_BIN) ./files/usr/libexec/rpcd/obhod $(1)/usr/libexec/rpcd/obhod
@@ -37,13 +38,13 @@ endef
 
 define Package/obhod/postinst
 #!/bin/sh
-	[ -n "$$IPKG_INSTROOT" ] || { /etc/init.d/obhod enable; [ -d /var/lock/obhod-update.lock ] || /etc/init.d/rpcd reload; }
+	[ -n "$$IPKG_INSTROOT" ] || { /etc/init.d/obhod enable; /etc/init.d/obhod-subscriptions enable; /etc/init.d/obhod-subscriptions start; [ -d /var/lock/obhod-update.lock ] || /etc/init.d/rpcd reload; }
 exit 0
 endef
 
 define Package/obhod/prerm
 #!/bin/sh
-[ -n "$$IPKG_INSTROOT" ] || /etc/init.d/obhod stop
+	[ -n "$$IPKG_INSTROOT" ] || { /etc/init.d/obhod-subscriptions stop; /etc/init.d/obhod-subscriptions disable; /etc/init.d/obhod stop; }
 exit 0
 endef
 

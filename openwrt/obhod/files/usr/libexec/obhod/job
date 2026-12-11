@@ -6,7 +6,7 @@ RUN=/var/run/obhod
 LOCK=/var/lock/obhod-job.lock
 operation() { ucode /usr/libexec/obhod/operation.uc "$@"; }
 action=${2:-}
-case "$action" in start|stop|restart|diagnostics|dns-prepare) ;; *) echo 'Недопустимая операция.' >&2; exit 1 ;; esac
+case "$action" in start|stop|restart|diagnostics|dns-prepare|subscription-refresh) ;; *) echo 'Недопустимая операция.' >&2; exit 1 ;; esac
 mkdir -p "$RUN"; chmod 700 "$RUN"
 if [ "$1" = start ]; then
     token=$(operation acquire job '' "$$") || { echo 'Другая операция Обхода ещё выполняется.' >&2; exit 1; }
@@ -17,7 +17,9 @@ if [ "$1" = start ]; then
     (
         set +u; . /usr/share/libubox/jshn.sh
         json_init; json_add_string name obhod-job; json_add_object instances; json_add_object task
-        json_add_array command; json_add_string '' /usr/libexec/obhod/job; json_add_string '' worker; json_add_string '' "$action"; json_add_string '' "$token"; json_close_array
+        json_add_array command; json_add_string '' /usr/libexec/obhod/job; json_add_string '' worker; json_add_string '' "$action"; json_add_string '' "$token"
+        [ "${3:-}" != scheduled ] || json_add_string '' scheduled
+        json_close_array
         json_add_boolean stdout 1; json_add_boolean stderr 1
         json_close_object; json_close_object
         ubus call service set "$(json_dump)" >/dev/null
@@ -37,6 +39,13 @@ finish() {
 }
 trap finish EXIT
 trap 'exit 130' INT TERM
+if [ "$action" = subscription-refresh ]; then
+    work=$(mktemp -d "$RUN/diagnostics.XXXXXX")
+    printf '%s\n' "$work" > "$LOCK/work"
+    printf 'Загружаем и проверяем подписку VLESS…\n' > "$RUN/job-message"
+    if message=$(/usr/libexec/obhod/subscription-refresh "$work" "${4:-}"); then result=done; fi
+    exit 0
+fi
 if [ "$action" = dns-prepare ]; then
     if /usr/libexec/obhod/dns-pool-install > "$RUN/control-log" 2>&1; then
         result=done; message='DNS-группы готовы. Выберите серверы и сохраните настройки.'
@@ -59,8 +68,11 @@ fi
 work=$(mktemp -d "$RUN/diagnostics.XXXXXX")
 printf '%s\n' "$work" > "$LOCK/work"
 printf 'Проверяем конфигурацию, DNS и выбранный маршрут…\n' > "$RUN/job-message"
-jsonfilter -i /etc/obhod/settings.json -e '@.config' > "$work/config" 2>/dev/null || true
-if /usr/bin/sing-box check -c "$work/config" >/dev/null 2>&1; then touch "$work/config-ok"; fi
+if [ -f "$RUN/ready" ]; then
+    /usr/bin/sing-box check -c "$RUN/config.json" >/dev/null 2>&1 && touch "$work/config-ok"
+elif /usr/libexec/obhod/prepare-config validate /etc/obhod/settings.json > "$work/config-error"; then
+    touch "$work/config-ok"
+fi
 if [ -f "$RUN/ready" ]; then
     nft list table inet sing-box >/dev/null 2>&1 && touch "$work/firewall-ok" || true
     if [ -s "$RUN/dns-pool-filter.json" ] &&
@@ -79,7 +91,7 @@ if [ -f "$RUN/ready" ]; then
         (sleep 5; kill "$child" 2>/dev/null) & timer=$!
         if wait "$child" && grep -Eq '198\.(18|19)\.[0-9]+\.[0-9]+' "$work/fakeip"; then touch "$work/fakeip-ok"; fi
         kill "$timer" 2>/dev/null || true; wait "$timer" 2>/dev/null || true
-    /usr/libexec/obhod/monitor diagnose || true
+    /usr/libexec/obhod/monitor diagnose "$work/route" || true
 fi
 ucode /usr/libexec/obhod/diagnostics.uc "$work" > "$work/result"
 mv "$work/result" "$RUN/diagnostics.json"

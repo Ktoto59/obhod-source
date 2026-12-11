@@ -5,18 +5,20 @@ umask 077
 STATE=/etc/obhod/settings.json
 RUN=/var/run/obhod
 CONTROL=/usr/libexec/obhod/control
+STALE_AGE=/etc/obhod/route-stale-minutes
 
 reply() {
 	json_init
 	json_add_boolean ok "$1"
 	[ -z "$2" ] || json_add_string error "$2"
+	[ -z "$3" ] || json_add_string subscriptionRevision "$3"
 	json_dump
 }
 
 operation() { ucode /usr/libexec/obhod/operation.uc "$@"; }
 
 [ "$1" = list ] && {
-	printf '%s\n' '{"status":{},"upload":{"action":"string","upload":"string","data":"string","index":0},"apply":{"settings":"string","start":true,"upload":"string"},"start":{},"stop":{},"subscription":{"url":"string"},"installCore":{"profile":"string","version":"string"},"removeCore":{},"coreVersions":{},"coreSizes":{},"update":{"action":"string"},"interfaces":{},"logs":{},"clearLogs":{},"diagnostics":{},"service":{"action":"string"},"diagnose":{}}'
+	printf '%s\n' '{"status":{},"upload":{"action":"string","upload":"string","data":"string","index":0},"routeStaleAge":{"minutes":"string"},"dnsCheck":{"settings":"string"},"apply":{"settings":"string","start":true,"upload":"string"},"start":{},"stop":{},"subscription":{"url":"string","managed":true},"installCore":{"profile":"string","version":"string"},"removeCore":{},"coreVersions":{},"coreSizes":{},"update":{"action":"string"},"interfaces":{},"logs":{},"clearLogs":{},"diagnostics":{},"service":{"action":"string"},"diagnose":{}}'
 	exit 0
 }
 [ "$1" = call ] || exit 1
@@ -29,6 +31,13 @@ cat > "$request"
 jsonfilter -i "$request" -e '@' >/dev/null 2>&1 || { reply 0 'Некорректный запрос.'; exit 0; }
 
 case "$2" in
+	dnsCheck)
+		token=$(operation acquire apply '' "$$") || { reply 0 'Другая операция ещё выполняется.'; exit 0; }
+		trap 'rm -f "$request"; operation release apply "$token" "$$"' EXIT
+		exec 9>/var/lock/obhod-apply.lock/lease || exit 1
+		operation hold apply "$token" "$$" || exit 1
+		/usr/libexec/obhod/dns-check "$request"
+		;;
 	upload)
 		ucode /usr/libexec/obhod/upload.uc "$request"
 		;;
@@ -37,9 +46,15 @@ case "$2" in
 		. /usr/libexec/obhod/package-lib.sh
 		manager=opkg; [ ! -f /etc/apk/world ] || manager=apk
 		# Loading a 35 MB Go binary on every poll is expensive on small routers.
-		# BusyBox stat is not enabled in every router image; ls is always present.
-		core_key=$(ls -ln /usr/bin/sing-box 2>/dev/null)
-		if [ -n "$core_key" ] && { [ "$core_key" != "$(cat "$RUN/core-version-key" 2>/dev/null)" ] || [ ! -f "$RUN/core-capabilities" ]; }; then
+		# Reproducible packages can have identical binary sizes and mtimes.
+		core_key=$(ucode -e '
+			import { stat } from "fs";
+			let core = stat("/usr/bin/sing-box");
+			if (core?.type == "file")
+				printf("%d:%d:%d:%d:%d:%d", core.dev.major, core.dev.minor,
+				       core.inode, core.size, core.mtime, core.ctime);
+		')
+		if [ -n "$core_key" ] && { [ "$core_key" != "$(cat "$RUN/core-version-key" 2>/dev/null)" ] || [ ! -f "$RUN/core-capabilities" ] || [ ! -s "$RUN/core-version" ]; }; then
 			cache=$(mktemp "$RUN/core-version.XXXXXX")
 			if /usr/bin/sing-box version > "$cache" 2>/dev/null; then
 				mv "$cache" "$RUN/core-version"
@@ -68,7 +83,9 @@ case "$2" in
 		json_add_string updateMessage "$(cat "$RUN/update-message" 2>/dev/null)"
 		json_add_string availableVersion "$available_version"
 		json_add_boolean updateAvailable "$(if [ "$available_version" != "$app_version" ] && jsonfilter -i "$RUN/update-release.json" -e '@.available' 2>/dev/null | grep -qx true; then echo 1; else echo 0; fi)"
-		json_add_string error "$(cat "$RUN/error" 2>/dev/null)"
+		service_error=$(cat "$RUN/error" 2>/dev/null)
+		[ -n "$service_error" ] || [ ! -f "$RUN/ready" ] || service_error=$(cat "$RUN/bootstrap-error" 2>/dev/null)
+		json_add_string error "$service_error"
 		json_add_boolean jobBusy "$([ -d /var/lock/obhod-job.lock ] && echo 1 || echo 0)"
 		native_dns=0
 		[ -z "$core_key" ] || { grep -qx dns-pool-v1 "$RUN/core-capabilities" 2>/dev/null && native_dns=1; } || true
@@ -79,14 +96,36 @@ case "$2" in
 		json_add_string jobState "$(cat "$RUN/job-state" 2>/dev/null)"
 		json_add_string jobAction "$(cat "$RUN/job-action" 2>/dev/null)"
 		json_add_string jobMessage "$(cat "$RUN/job-message" 2>/dev/null)"
-		json_add_string routeName "$(jsonfilter -i "$RUN/telemetry.json" -e '@.name' 2>/dev/null)"
-		json_add_string routeDelay "$(jsonfilter -i "$RUN/telemetry.json" -e '@.delay' 2>/dev/null)"
-		json_add_string routeCheckedAt "$(jsonfilter -i "$RUN/telemetry.json" -e '@.checkedAt' 2>/dev/null)"
-		json_add_string routeReceivedAt "$(jsonfilter -i "$RUN/telemetry.json" -e '@.receivedAt' 2>/dev/null)"
-		json_add_string routeDiagnosedAt "$(jsonfilter -i "$RUN/telemetry.json" -e '@.diagnosedAt' 2>/dev/null)"
-		json_add_string routeMaxAge "$(jsonfilter -i "$RUN/telemetry.json" -e '@.maxAge' 2>/dev/null)"
-		json_add_boolean routeKnown "$(jsonfilter -i "$RUN/telemetry.json" -e '@.known' 2>/dev/null | grep -qx true && echo 1 || echo 0)"
-		json_add_boolean routeOk "$(jsonfilter -i "$RUN/telemetry.json" -e '@.ok' 2>/dev/null | grep -qx true && echo 1 || echo 0)"
+		json_add_string subscriptionRevision "$(jsonfilter -i "$STATE" -e '@.subscriptionRevision' 2>/dev/null)"
+		json_add_string subscriptionState "$(cat "$RUN/subscription-state" 2>/dev/null)"
+		json_add_string subscriptionMessage "$(cat "$RUN/subscription-message" 2>/dev/null)"
+		json_add_string subscriptionChecked "$(cat "$RUN/subscription-checked" 2>/dev/null)"
+		json_add_string subscriptionNext "$(cat "$RUN/subscription-next" 2>/dev/null)"
+		json_add_boolean subscriptionPending "$([ -f "$RUN/subscription-pending" ] && echo 1 || echo 0)"
+		route=$(jsonfilter -i "$RUN/telemetry.json" -e '@.route' 2>/dev/null)
+		nested=0
+		if [ -n "$route" ]; then nested=1
+		else route=$(cat "$RUN/telemetry.json" 2>/dev/null); fi
+		route_field() { jsonfilter -s "$route" -e "@.$1" 2>/dev/null; }
+		delay=$(route_field delay)
+		checked=$(route_field checkedAt)
+		failed=$(route_field failedAt)
+		json_add_string routeName "$(route_field name)"
+		json_add_string routeDelay "$delay"
+		json_add_string routeCheckedAt "$checked"
+		json_add_string routeReceivedAt "$(route_field receivedAt)"
+		json_add_string routeDiagnosedAt "$(route_field diagnosedAt)"
+		json_add_string routeMaxAge "$(route_field maxAge)"
+		json_add_string routeFailedAt "$failed"
+		json_add_boolean routeHistoryUnavailable "$([ "$(route_field historyUnavailable)" = true ] && echo 1 || echo 0)"
+		if [ "$nested" = 1 ]; then
+			json_add_boolean routeKnown "$([ -n "$checked$failed" ] && echo 1 || echo 0)"
+			json_add_boolean routeOk "$([ "${delay:-0}" -gt 0 ] && [ "${failed:-0}" -le "${checked:-0}" ] && echo 1 || echo 0)"
+		else
+			json_add_boolean routeKnown "$([ "$(route_field known)" = true ] && echo 1 || echo 0)"
+			json_add_boolean routeOk "$([ "$(route_field ok)" = true ] && echo 1 || echo 0)"
+		fi
+		json_add_string routeStaleMinutes "$(cat "$STALE_AGE" 2>/dev/null)"
 		json_dump
 		;;
 	coreVersions)
@@ -123,7 +162,7 @@ case "$2" in
 		;;
 	service|diagnose)
 		if [ "$2" = diagnose ]; then action=diagnostics
-		else action=$(jsonfilter -i "$request" -e '@.action' 2>/dev/null); case "$action" in start|stop|restart|dns-prepare) ;; *) reply 0 'Недопустимое действие службы.'; exit 0 ;; esac; fi
+		else action=$(jsonfilter -i "$request" -e '@.action' 2>/dev/null); case "$action" in start|stop|restart|dns-prepare|subscription-refresh) ;; *) reply 0 'Недопустимое действие службы.'; exit 0 ;; esac; fi
 		if message=$(/usr/libexec/obhod/job start "$action" 2>&1); then reply 1
 		else reply 0 "$message"; fi
 		;;
@@ -149,31 +188,41 @@ case "$2" in
 	subscription)
 		url=$(jsonfilter -i "$request" -e '@.url' 2>/dev/null)
 		[ "${#url}" -le 4096 ] || { reply 0 'URL слишком длинный.'; exit 0; }
-		case "$url" in http://*|https://*) ;; *) reply 0 'URL должен начинаться с http:// или https://.'; exit 0 ;; esac
+		case "$url" in http://*|https://*|HTTPS://*) ;; *) reply 0 'URL должен начинаться с http:// или https://.'; exit 0 ;; esac
 		file=$(mktemp "$RUN/subscription.XXXXXX") || exit 1
 		trap 'rm -f "$request" "$file"' EXIT
-		# Both a time limit and a file limit apply, including chunked responses.
-		{ (ulimit -c 0; ulimit -f 256
-			if command -v curl >/dev/null 2>&1; then
-				curl --fail --silent --location --proto '=http,https' --proto-redir '=http,https' --max-time 12 --max-filesize 131072 --user-agent 'v2rayN/Obhod' --output "$file" -- "$url"
-			else
-				uclient-fetch -q -T 12 -U 'v2rayN/Obhod' -O "$file" "$url"
-			fi
-		); fetch_result=$?; [ "$fetch_result" = 0 ]; } 2>/dev/null || {
+		mode=manual
+		[ "$(jsonfilter -i "$request" -e '@.managed' 2>/dev/null)" != true ] || mode=managed
+		/usr/libexec/obhod/subscription-fetch "$url" "$file" "$mode" || {
 			reply 0 'Не удалось загрузить подписку: проверьте URL, размер и доступность сервера.'; exit 0;
 		}
-		[ "$(wc -c < "$file")" -le 131072 ] || { reply 0 'Подписка больше 128 КБ.'; exit 0; }
+		if [ "$mode" = managed ]; then
+			ucode /usr/libexec/obhod/subscription.uc parse "$file" 2>/dev/null ||
+				reply 0 'Автообновление доступно для подключений VLESS с поддерживаемым транспортом. Проверьте подписку.'
+			exit 0
+		fi
 		# Do not export large text through jshn's environment (Linux limits each
 		# argument/environment entry). Base64 can be streamed safely as JSON.
 		ucode -e 'import { readfile } from "fs"; printf("{\"ok\":true,\"base64\":\"%s\"}\n", b64enc(readfile(ARGV[0])));' "$file"
+		;;
+	routeStaleAge)
+		minutes=$(jsonfilter -i "$request" -e '@.minutes' 2>/dev/null) || { reply 0 'Укажите порог в минутах.'; exit 0; }
+		case "$minutes" in 0*|*[!0-9]*|?????*) minutes=invalid ;; esac
+		if [ -n "$minutes" ] && ! [ "$minutes" -le 1440 ] 2>/dev/null; then
+			reply 0 'Укажите целое число от 1 до 1440 минут или оставьте поле пустым.'; exit 0
+		fi
+		[ "$minutes" != "$(cat "$STALE_AGE" 2>/dev/null)" ] || { reply 1; exit 0; }
+		file=$(mktemp /etc/obhod/route-stale.XXXXXX) || { reply 0 'Не удалось сохранить порог замера.'; exit 0; }
+		trap 'rm -f "$request" "$file"' EXIT
+		printf '%s\n' "$minutes" > "$file" && mv "$file" "$STALE_AGE" &&
+			reply 1 || reply 0 'Не удалось сохранить порог замера.'
 		;;
 	apply|start|stop)
 		# Serialize configuration writes and start/stop operations from all sessions.
 		token=$(operation acquire apply '' "$$") || { reply 0 'Другая операция ещё выполняется.'; exit 0; }
 		candidate=
-		previous=
-		staged=
-		trap 'rm -f "$request" "$candidate" "$previous" "$staged"; operation release apply "$token" "$$"' EXIT
+		stamped=
+		trap 'rm -f "$request" "$candidate" "$stamped"; operation release apply "$token" "$$"' EXIT
 		exec 9>/var/lock/obhod-apply.lock/lease || exit 1
 		operation hold apply "$token" "$$" || exit 1
 		if [ "$2" = stop ]; then
@@ -200,6 +249,33 @@ case "$2" in
 		schema=$(jsonfilter -i "$candidate" -e '@.version' 2>/dev/null)
 		profile_version=$(jsonfilter -i "$candidate" -e '@.profile.version' 2>/dev/null)
 		[ "$schema" = 1 ] && [ "$profile_version" = 6 ] || { reply 0 'Неподдерживаемый формат настроек.'; exit 0; }
+		revision=$(jsonfilter -i "$STATE" -e '@.subscriptionRevision' 2>/dev/null)
+		expected=$(jsonfilter -i "$candidate" -e '@.subscriptionRevision' 2>/dev/null)
+		[ "$expected" = "$revision" ] || {
+			reply 0 'Подписка обновилась после открытия страницы. Обновите страницу перед сохранением.'; exit 0;
+		}
+		ucode /usr/libexec/obhod/subscription.uc validate "$candidate" >/dev/null 2>&1 || {
+			reply 0 'Не удалось сохранить подписку. Проверьте HTTPS-ссылку и подключения VLESS.'; exit 0;
+		}
+		old_url=$(jsonfilter -i "$STATE" -e '@.subscription.url' 2>/dev/null)
+		new_url=$(jsonfilter -i "$candidate" -e '@.subscription.url' 2>/dev/null)
+		old_interval=0
+		new_interval=0
+		if [ -n "$old_url$new_url" ]; then
+			old_interval=$(ucode /usr/libexec/obhod/subscription.uc interval "$STATE" 2>/dev/null) || old_interval=0
+			new_interval=$(ucode /usr/libexec/obhod/subscription.uc interval "$candidate") || exit 1
+			stamped=$(mktemp "$RUN/settings.XXXXXX") || exit 1
+			ucode /usr/libexec/obhod/subscription.uc stamp "$candidate" "$STATE" > "$stamped" 2>/dev/null
+			case "$?" in
+				0)
+					[ "$(wc -c < "$stamped")" -le 196608 ] || { reply 0 'Настройки больше 192 КБ.'; exit 0; }
+					mv "$stamped" "$candidate" || exit 1
+					revision=$(jsonfilter -i "$candidate" -e '@.subscriptionRevision')
+					;;
+				3) ;;
+				*) reply 0 'Не удалось сохранить новую ревизию подписки.'; exit 0 ;;
+			esac
+		fi
 		# Reapplying an identical profile must not tear down active connections,
 		# restart dnsmasq or rewrite flash. Explicit restart remains available.
 		if [ -s "$STATE" ] && [ -s "$RUN/prepared.sha" ] &&
@@ -209,28 +285,20 @@ case "$2" in
                 pid=$(cat "$RUN/run-pid" 2>/dev/null) && operation alive "$pid"; } ||
               { [ "$requested_start" != true ] && [ ! -f "$RUN/ready" ] && [ ! -f "$RUN/run-pid" ] &&
                 [ ! -f /etc/obhod/dns-backup.json ] && [ "$(uci -q get obhod.main.enabled)" != 1 ]; }; }; then
-			reply 1; exit 0
+			reply 1 '' "$revision"; exit 0
 		fi
-		jsonfilter -i "$candidate" -e '@.config' > "$RUN/check.json" 2>/dev/null
-		/usr/bin/sing-box check -c "$RUN/check.json" >/dev/null 2>&1 || { rm -f "$RUN/check.json"; reply 0 'Ядро отклонило конфигурацию; прежние настройки сохранены.'; exit 0; }
-		rm -f "$RUN/check.json"
-		was_running=0
-		[ ! -f "$RUN/ready" ] || was_running=1
-		old_enabled=$(uci -q get obhod.main.enabled || echo 0)
-		if [ -f "$STATE" ]; then previous=$(mktemp /etc/obhod/previous.XXXXXX); cp "$STATE" "$previous" || exit 1; fi
-		# Keep unchanged candidates in RAM. Only a real change stages an atomic
-		# replacement on the configuration filesystem.
-		staged=$(mktemp /etc/obhod/settings.XXXXXX) || exit 1
-		cp "$candidate" "$staged" && mv "$staged" "$STATE" || { reply 0 'Не удалось сохранить настройки.'; exit 0; }
-		if [ "$requested_start" = true ] || [ "$was_running" = 1 ]; then
-			if ! "$CONTROL" start; then
-				if [ -n "$previous" ]; then mv "$previous" "$STATE"; else rm -f "$STATE"; fi
-				uci set "obhod.main.enabled=$old_enabled"; uci commit obhod
-				[ "$was_running" = 0 ] || "$CONTROL" start
-				reply 0 'Запуск не удался; предыдущие настройки возвращены.'; exit 0
+		mode=apply
+		[ "$old_url" = "$new_url" ] && [ "$old_interval" = "$new_interval" ] || mode=schedule
+		if message=$(/usr/libexec/obhod/apply-candidate "$candidate" "$requested_start" "$mode"); then
+			if [ "$old_url" != "$new_url" ]; then
+				rm -f "$RUN/subscription-state" "$RUN/subscription-message" "$RUN/subscription-checked"
 			fi
-		fi
-		reply 1
+			if [ "$mode" = schedule ]; then
+				rm -f "$RUN/subscription-next"
+				[ "$new_interval" -eq 0 ] || printf '%s\n' "$(( $(date +%s) + new_interval ))" > "$RUN/subscription-next"
+			fi
+			reply 1 '' "$revision"
+		else reply 0 "${message:-Не удалось сохранить настройки.}"; fi
 		;;
 	*) reply 0 'Неизвестная операция.' ;;
 esac

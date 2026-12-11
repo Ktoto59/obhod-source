@@ -17,18 +17,24 @@ import tarfile
 import tempfile
 
 ROOT = Path(__file__).resolve().parent.parent
-VERSION = '0.1.20'
+VERSION = '0.1.21'
 DEPS = ['firewall4', 'kmod-tun', 'kmod-nft-tproxy', 'kmod-nft-queue',
         'uclient-fetch', 'ca-bundle', 'jshn', 'jsonfilter', 'rpcd', 'rpcd-mod-file', 'ucode', 'ucode-mod-fs']
 POST = '''#!/bin/sh
 [ -n "$IPKG_INSTROOT" ] && exit 0
 /etc/init.d/obhod enable
+/etc/init.d/obhod-subscriptions enable
+/etc/init.d/obhod-subscriptions start
 if [ -d /var/lock/obhod-update.lock ]; then touch /var/run/obhod/rpcd-reload-needed
 else /etc/init.d/rpcd reload >/dev/null 2>&1 || true; fi
 exit 0
 '''
 PRE_REMOVE = '''#!/bin/sh
-[ -n "$IPKG_INSTROOT" ] || /etc/init.d/obhod stop
+[ -n "$IPKG_INSTROOT" ] || {
+    /etc/init.d/obhod-subscriptions stop
+    /etc/init.d/obhod-subscriptions disable
+    /etc/init.d/obhod stop
+}
 exit 0
 '''
 LUCI_POST = '''#!/bin/sh

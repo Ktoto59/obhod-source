@@ -1,0 +1,83 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+set -eu
+umask 077
+RUN=/var/run/obhod
+BASE=/usr/libexec/obhod
+STATE=/etc/obhod/settings.json
+due() {
+	[ "$interval" -gt 0 ] || return 1
+	now=$(date +%s)
+	next=$(cat "$RUN/subscription-next" 2>/dev/null || echo 0)
+	[ "$next" -le "$now" ] || [ "$next" -gt "$((now + interval))" ]
+}
+if [ "${1:-}" = supervise ]; then
+	timer=
+	trap '[ -z "$timer" ] || { kill "$timer" 2>/dev/null || true; wait "$timer" 2>/dev/null || true; }; exit 0' INT TERM
+	while :; do
+		"$0" tick
+		sleep 60 & timer=$!
+		wait "$timer"
+		timer=
+	done
+fi
+if [ "${1:-}" = tick ]; then
+	[ "$(jsonfilter -i "$STATE" -e '@.subscription.url' 2>/dev/null)" ] || exit 0
+	interval=$(ucode "$BASE/subscription.uc" interval "$STATE") || exit 0
+	due || exit 0
+	# The job survives the service restart that may follow a refresh.
+	"$BASE/job" start subscription-refresh scheduled >/dev/null 2>&1 || true
+	exit 0
+fi
+
+work=$1
+interval=$(ucode "$BASE/subscription.uc" interval "$STATE")
+if [ "${2:-}" = scheduled ] && ! due; then
+	printf '%s\n' 'Срок проверки подписки ещё не наступил.'
+	exit 0
+fi
+result=error
+message='Не удалось обновить подписку. Прежние подключения сохранены.'
+finish() {
+	delay=900
+	[ "$result" != done ] || delay=$interval
+	now=$(date +%s)
+	if [ "$interval" -gt 0 ]; then printf '%s\n' "$((now + delay))" > "$RUN/subscription-next"
+	else rm -f "$RUN/subscription-next"; fi
+	printf '%s\n' "$now" > "$RUN/subscription-checked"
+	printf '%s\n' "$message" > "$RUN/subscription-message"
+	printf '%s\n' "$result" > "$RUN/subscription-state"
+	printf '%s\n' "$message"
+}
+trap finish EXIT
+trap 'exit 130' INT TERM
+url=$(jsonfilter -i "$STATE" -e '@.subscription.url' 2>/dev/null)
+[ -n "$url" ] || exit 1
+"$BASE/subscription-fetch" "$url" "$work/feed" managed 9>&- || exit 1
+ucode "$BASE/subscription.uc" refresh "$STATE" "$work/feed" > "$work/candidate" 2>/dev/null || {
+	message='Некорректный список VLESS. Прежние подключения сохранены.'
+	exit 1
+}
+if ucode "$BASE/settings-equal.uc" "$STATE" "$work/candidate"; then
+	result=done
+	message='Подписка проверена. Изменений нет.'
+	exit 0
+fi
+ucode "$BASE/subscription.uc" stamp "$work/candidate" > "$work/settings"
+[ "$(wc -c < "$work/settings")" -le 196608 ] || {
+	message='Обновлённый профиль превышает 192 КБ. Прежние подключения сохранены.'
+	exit 1
+}
+ucode "$BASE/subscription.uc" check "$work/settings" > "$work/check" 2>/dev/null &&
+	/usr/bin/sing-box check -c "$work/check" 9>&- >/dev/null 2>&1 || {
+		message='Ядро отклонило подключения подписки. Прежние подключения сохранены.'
+		exit 1
+	}
+if reason=$("$BASE/apply-candidate" "$work/settings" false refresh 2>/dev/null); then
+	result=done
+	message='Список подключений подписки обновлён.'
+	[ ! -f "$RUN/subscription-pending" ] || message='Список сохранён. Новые маршруты будут доступны при следующем запуске Обхода.'
+else
+	message=${reason:-$message}
+	exit 1
+fi

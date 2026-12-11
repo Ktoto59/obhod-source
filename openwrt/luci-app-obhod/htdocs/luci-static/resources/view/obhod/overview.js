@@ -8,10 +8,13 @@
 'require obhod.core as core';
 
 var status = rpc.declare({ object: 'obhod', method: 'status', nobatch: true });
+var dnsCheck = rpc.declare({ object: 'obhod', method: 'dnsCheck', params: ['settings'], nobatch: true });
+var routeStaleAge = rpc.declare({ object: 'obhod', method: 'routeStaleAge', params: ['minutes'], nobatch: true });
 var apply = rpc.declare({ object: 'obhod', method: 'apply', params: ['settings', 'start', 'upload'], nobatch: true });
 var upload = rpc.declare({ object: 'obhod', method: 'upload', params: ['action', 'upload', 'data', 'index'], nobatch: true });
 var stop = rpc.declare({ object: 'obhod', method: 'stop', nobatch: true });
-var subscription = rpc.declare({ object: 'obhod', method: 'subscription', params: ['url'], nobatch: true });
+var subscription = rpc.declare({ object: 'obhod', method: 'subscription', params: ['url', 'managed'], nobatch: true });
+var serverPlural = new Intl.PluralRules('ru');
 var installCore = rpc.declare({ object: 'obhod', method: 'installCore', params: ['profile', 'version'], nobatch: true });
 var removeCore = rpc.declare({ object: 'obhod', method: 'removeCore', nobatch: true });
 var coreVersions = rpc.declare({ object: 'obhod', method: 'coreVersions', nobatch: true });
@@ -24,13 +27,13 @@ var clearLogs = rpc.declare({ object: 'obhod', method: 'clearLogs', nobatch: tru
 var diagnostics = rpc.declare({ object: 'obhod', method: 'diagnostics', nobatch: true });
 var diagnose = rpc.declare({ object: 'obhod', method: 'diagnose', nobatch: true });
 var DNS_PRESETS = {
-  cloudflare: { title: 'Cloudflare', plain: '1.1.1.1', tls: 'one.one.one.one', https: ['cloudflare-dns.com', '/dns-query'], bootstrap: '1.1.1.1' },
-  google: { title: 'Google', plain: '8.8.8.8', tls: 'dns.google', https: ['dns.google', '/dns-query'], bootstrap: '8.8.8.8' },
-  quad9: { title: 'Quad9', plain: '9.9.9.9', tls: 'dns.quad9.net', https: ['dns.quad9.net', '/dns-query'], bootstrap: '9.9.9.9' },
-  'quad9-unfiltered': { title: 'Quad9 без фильтрации', plain: '9.9.9.10', tls: 'dns10.quad9.net', https: ['dns10.quad9.net', '/dns-query'], bootstrap: '9.9.9.10' },
-  adguard: { title: 'AdGuard', plain: '94.140.14.14', tls: 'dns.adguard-dns.com', https: ['dns.adguard-dns.com', '/dns-query'], bootstrap: '94.140.14.14' },
-  controld: { title: 'Control D', plain: '76.76.2.0', tls: 'p0.freedns.controld.com', https: ['freedns.controld.com', '/p0'], bootstrap: '76.76.2.0' },
-  'controld-ads': { title: 'Control D · блокировка рекламы', plain: '76.76.2.2', tls: 'p2.freedns.controld.com', https: ['freedns.controld.com', '/p2'], bootstrap: '76.76.2.2' }
+  cloudflare: { title: 'Cloudflare', tls: 'one.one.one.one', https: ['cloudflare-dns.com', '/dns-query'] },
+  google: { title: 'Google', tls: 'dns.google', https: ['dns.google', '/dns-query'] },
+  quad9: { title: 'Quad9', tls: 'dns.quad9.net', https: ['dns.quad9.net', '/dns-query'] },
+  'quad9-unfiltered': { title: 'Quad9 без фильтрации', tls: 'dns10.quad9.net', https: ['dns10.quad9.net', '/dns-query'] },
+  adguard: { title: 'AdGuard', tls: 'dns.adguard-dns.com', https: ['dns.adguard-dns.com', '/dns-query'] },
+  controld: { title: 'Control D', tls: 'p0.freedns.controld.com', https: ['freedns.controld.com', '/p0'] },
+  'controld-ads': { title: 'Control D · блокировка рекламы', tls: 'p2.freedns.controld.com', https: ['freedns.controld.com', '/p2'] }
 };
 
 function checked(node) { return node.checked === true; }
@@ -96,7 +99,9 @@ return view.extend({
     this.coreCatalog = data[5] || {unavailable:true};
     try { saved = data[1] ? JSON.parse(data[1]) : {}; }
     catch (_) { throw new Error('Не удалось прочитать профиль Обхода. Сохранённые настройки не изменены.'); }
-    this.profile = saved.profile || core.defaults();
+    this.profile = saved.profile ? core.validate(saved.profile) : core.defaults();
+    this.subscription = saved.subscription || null;
+    this.subscriptionRevision = saved.subscriptionRevision || '';
     if (!saved.profile && data[2]) {
       try {
         var defaults = JSON.parse(data[2]);
@@ -125,11 +130,18 @@ return view.extend({
     this.coreHint = E('p', { 'class': 'ob-help' });
     this.coreButton = E('button', { type: 'button', 'class': 'cbi-button ob-button ob-primary', click: ui.createHandlerFn(this, this.installProtocols) }, 'Установить выбранное ядро');
     this.removeCoreButton = E('button', { type:'button', 'class':'cbi-button ob-button ob-danger', click:ui.createHandlerFn(this,this.confirmRemoveCore) }, 'Удалить ядро');
-    this.importMode = E('select', {}, [E('option', { value: 'subscription' }, 'Подписка V2Ray'),
+    this.importMode = E('select', {}, [E('option', { value: 'subscription' }, 'Подписка V2Ray · разовый импорт'),
+      E('option', { value: 'managed-subscription' }, 'Подписка V2Ray · автообновление VLESS'),
       E('option', { value: 'connection' }, 'Одна ссылка подключения'), E('option', { value: 'wireguard' }, 'WireGuard .conf')]);
     this.importText = E('textarea', { rows: 4, placeholder: 'Вставьте URL подписки, ссылки или Base64…', autocomplete: 'off', spellcheck: 'false' });
-    this.active = E('select', { change: function() { self.updateSummary(); } });
-    this.group = checkbox(this.profile.routing.failoverEnabled, function() { self.updateAll(); });
+    this.active = E('select', { change: function() {
+      if (self.subscription) delete self.subscription.pendingAutoGroup;
+      self.updateSummary();
+    } });
+    this.group = checkbox(this.profile.routing.failoverEnabled, function() {
+      if (self.subscription) delete self.subscription.pendingAutoGroup;
+      self.updateAll();
+    });
     this.all = checkbox(false, function() {
       self.tunnelRows.forEach(function(row) { row.input.checked = self.all.checked; }); self.updateAll();
     });
@@ -153,6 +165,7 @@ return view.extend({
       return E('option', {value:device.name}, device.label + (device.up ? '' : ' · неактивен'));
     })).concat([E('option',{value:'__manual__'},'Ввести вручную…')]));
     this.manageDns = checkbox(this.options.manageDns);
+    this.strictDns = checkbox(this.options.strictDns);
     this.ipv6 = checkbox(this.options.ipv6);
     this.disableQuic = checkbox(this.options.disableQuic);
     this.downloadLists = checkbox(this.options.downloadListsViaProxy);
@@ -160,16 +173,17 @@ return view.extend({
     this.dnsHeading = E('span');this.dnsSwitchCaption=E('span');this.dnsSwitchHelp=E('span');
     var routing = this.profile.routing;
     this.dnsEnabled = checkbox(routing.dnsResolverEnabled, function() { self.updateDnsFields(); });
-    this.dnsProtocol = E('select', {change:function() { self.applyDnsPreset(); }}, [['tls','DNS over TLS'],['https','DNS over HTTPS'],['udp','UDP'],['tcp','TCP']].map(function(item) { return E('option',{value:item[0]},item[1]); }));
-    this.dnsProtocol.value = routing.dnsProtocol || 'tls';
+    this.dnsProtocol = E('select', {change:function() { self.applyDnsPreset(); }}, [['tls','DNS over TLS'],['https','DNS over HTTPS']].map(function(item) { return E('option',{value:item[0]},item[1]); }));
+    var legacyDns = ['udp','tcp'].includes(routing.dnsProtocol) ? core.legacyDoH(routing.dnsServer) : null;
+    this.dnsProtocol.value = legacyDns ? 'https' : routing.dnsProtocol || 'tls';
     this.dnsPreset = E('select', {change:function() { self.applyDnsPreset(); }}, Object.keys(DNS_PRESETS).map(function(id) { return E('option',{value:id},DNS_PRESETS[id].title); }).concat([E('option',{value:'custom'},'Свой сервер')]));
-    this.dnsServer = E('input',{type:'text',value:routing.dnsServer || 'one.one.one.one',input:function(){self.dnsPreset.value='custom';}});
-    this.dnsBootstrap = E('input',{type:'text',value:routing.dnsBootstrap || '1.1.1.1',input:function(){self.dnsPreset.value='custom';}});
-    this.dnsPath = E('input',{type:'text',value:routing.dnsPath || '/dns-query',input:function(){self.dnsPreset.value='custom';}});
+    this.dnsServer = E('input',{type:'text',value:legacyDns ? legacyDns[0] : routing.dnsServer || 'one.one.one.one',input:function(){self.dnsPreset.value='custom';}});
+    this.dnsPath = E('input',{type:'text',value:legacyDns ? legacyDns[1] : routing.dnsPath || '/dns-query',input:function(){self.dnsPreset.value='custom';}});
     this.dnsTtl = E('input',{type:'number',min:10,max:86400,value:routing.dnsTtl || 60});
     this.dnsPreset.value = 'custom';
     Object.keys(DNS_PRESETS).forEach(function(id) { var preset=DNS_PRESETS[id], protocol=self.dnsProtocol.value;
-      if (self.dnsServer.value === (protocol==='https'?preset.https[0]:protocol==='tls'?preset.tls:preset.plain) && self.dnsBootstrap.value===preset.bootstrap) self.dnsPreset.value=id;
+      if (self.dnsServer.value === (protocol==='https'?preset.https[0]:preset.tls) &&
+          (protocol!=='https' || self.dnsPath.value===preset.https[1])) self.dnsPreset.value=id;
     });
     this.dnsPathField = field('Путь DNS over HTTPS', this.dnsPath, 'Обычно /dns-query.');
     this.dnsPoolMode = E('select',{change:function(){self.updateDnsFields();}},[
@@ -181,9 +195,23 @@ return view.extend({
     var dnsHost = dnsValue.includes(':') ? '['+dnsValue+']' : dnsValue;
     var currentDns = (routing.dnsProtocol || 'tls')+'://'+dnsHost+((routing.dnsProtocol==='https')?(routing.dnsPath||'/dns-query'):'');
     this.dnsUpstreams = E('textarea',{rows:4,spellcheck:'false',autocomplete:'off',placeholder:'https://1.1.1.1/dns-query\nhttps://1.0.0.1/dns-query'});
-    this.dnsUpstreams.value = Array.isArray(this.options.dnsUpstreams) ? this.options.dnsUpstreams.join('\n') : this.options.dnsUpstreams || currentDns;
-    this.dnsBootstrapServers = E('textarea',{rows:2,spellcheck:'false',placeholder:'1.1.1.1\n8.8.8.8'});
-    this.dnsBootstrapServers.value = Array.isArray(this.options.dnsBootstrapServers) ? this.options.dnsBootstrapServers.join('\n') : this.options.dnsBootstrapServers || routing.dnsBootstrap || '1.1.1.1';
+    var upstreams = Array.isArray(this.options.dnsUpstreams) ? this.options.dnsUpstreams : (this.options.dnsUpstreams || currentDns).split(/\r?\n/);
+    var knownBootstrap = core.bootstrapAddresses();
+    this.dnsUpstreams.value = upstreams.map(function(value, position) {
+      if (!value.trim() || /^(https|tls):\/\//i.test(value)) return value;
+      var address = value.trim().replace(/^(udp|tcp):\/\//i, '').replace(/:53$/, '');
+      if (knownBootstrap.includes(address)) return 'https://'+address+'/dns-query';
+      var replacement = core.legacyDoH(address);
+      if (replacement[0] === 'cloudflare-dns.com') return 'https://'+knownBootstrap[position % knownBootstrap.length]+'/dns-query';
+      return 'https://'+replacement[0]+replacement[1];
+    }).join('\n');
+    this.dnsBootstrapServers = E('textarea',{rows:4,spellcheck:'false',placeholder:'1.1.1.1\n8.8.8.8'});
+    var bootstrap = this.options.bootstrapDoH != null ? this.options.bootstrapDoH
+      : core.legacyBootstrapAddresses(this.options.dnsBootstrapServers || routing.dnsBootstrapServers || routing.dnsBootstrap);
+    this.dnsBootstrapServers.value = core.bootstrapAddresses(bootstrap).join('\n');
+    this.dnsCheckResult = E('div',{'class':'ob-help','aria-live':'polite'});
+    this.dnsCheckButton = E('button',{type:'button','class':'cbi-button ob-button',
+      click:ui.createHandlerFn(this,function(){return self.checkDnsSettings();})},'Проверить DNS-серверы');
     this.dnsPrepareButton = E('button',{type:'button','class':'cbi-button ob-button',click:ui.createHandlerFn(this,function(){
       if(self.lastStatus.coreBusy || self.lastStatus.updateBusy || self.lastStatus.jobBusy)return Promise.resolve();
       return self.operation(function(){return service('dns-prepare');});
@@ -204,7 +232,7 @@ return view.extend({
     this.tolerance = E('select', {}, [80, 50, 20].map(function(value) { return E('option', { value: String(value) }, value + ' мс'); }));
     this.tolerance.value = String(this.profile.routing.failoverTolerance || 80);
     this.testUrl = E('input',{type:'url',value:this.profile.routing.testUrl,placeholder:'https://www.gstatic.com/generate_204'});
-    this.listInterval = E('select',{},['1h','6h','12h','24h'].map(function(value){return E('option',{value:value},value);}));
+    this.listInterval = E('select',{},[['1h','Каждый час'],['6h','Каждые 6 часов'],['12h','Каждые 12 часов'],['24h','Раз в сутки']].map(function(entry){return E('option',{value:entry[0]},entry[1]);}));
     this.listInterval.value = this.profile.routing.updateInterval;
     var local = this.profile.routing.localLists.filter(function(list) { return list.enabled; });
     this.domainText = E('textarea', { rows: 5 }, local.map(function(list) { return list.domains.join('\n'); }).join('\n'));
@@ -235,6 +263,12 @@ return view.extend({
     this.routeSummary = E('p', { 'class': 'ob-route-name' });
     this.routeMode=E('span',{'class':'ob-counter ob-badge-green'});
     this.routeChecked=E('span',{'class':'ob-help'});
+    this.routeStale=E('span',{'class':'ob-help'});
+    this.routeFailure=E('span',{'class':'ob-help'});
+    this.staleMinutes = E('input',{type:'number',min:1,max:1440,step:1,placeholder:'Авто',value:data[0].routeStaleMinutes || ''});
+    this.staleAgeMessage = E('span',{'class':'ob-help','aria-live':'polite'});
+    this.staleAgeSave = E('button',{type:'button','class':'cbi-button ob-button ob-button-sm',
+      click:ui.createHandlerFn(this,function(){return self.saveRouteStaleAge();})},'Сохранить порог');
     this.installedCore=E('span');this.installedFlavor=E('span');this.installedState=E('span');
     this.coreBadge=E('span',{'class':'ob-counter'});
     this.downloadSize=E('span');this.installedSize=E('span');
@@ -274,7 +308,8 @@ return view.extend({
       card('Активный маршрут','',[
         E('div',{'class':'ob-route-line'},[E('span',{'class':'ob-route-icon'},routeIcon()),
           E('div',{'class':'ob-route-info'},[this.overviewLiveRoute,this.routeSummary]),this.overviewLiveDelay]),
-        E('div',{'class':'ob-inline-footer'},[this.routeChecked,jump('connections','Подключения')])],this.routeMode),
+        E('div',{'class':'ob-inline-footer'},[E('div',{'class':'ob-route-notes'},
+          [this.routeChecked,this.routeStale,this.routeFailure]),jump('connections','Подключения')])],this.routeMode),
       card('Состояние системы','',[this.healthRows,
         E('div',{'class':'ob-inline-footer'},[this.healthNote,jump('diagnostics','Диагностика')])],this.healthBadge)]));
     var stats = E('div', { 'class': 'ob-stats' });
@@ -293,7 +328,7 @@ return view.extend({
     this.panels.overview.appendChild(this.updateDetails);
     this.importDetails = E('details', { 'class': 'ob-import' }, [E('summary', {}, 'Добавить подключения'), card('Импорт', 'Импортируйте подписку или настройки своего сервера.', [
       field('Способ импорта', this.importMode), field('Подписка или настройки', this.importText),
-      E('div', { 'class': 'ob-inline-actions' }, [E('button', { type: 'button', 'class': 'cbi-button ob-button ob-primary', click: ui.createHandlerFn(this, this.importConnections) }, 'Добавить подключения'), E('span', { 'class': 'ob-help' }, 'URL подписки не сохраняется.')]) ])]);
+      E('div', { 'class': 'ob-inline-actions' }, [E('button', { type: 'button', 'class': 'cbi-button ob-button ob-primary', click: ui.createHandlerFn(this, this.importConnections) }, 'Добавить подключения')]) ])]);
     this.importDetails.open = this.profile.tunnels.length === 0;
     this.importDetails.appendChild(E('p',{'class':'ob-import-hint ob-help'},'Подписка: HTTP(S)-URL, список vless://, ss:// и других ссылок или Base64. WireGuard: полный текст .conf с [Interface] и [Peer].'));
     this.importToggle=E('button',{type:'button','class':'cbi-button ob-button ob-primary','aria-expanded':String(this.importDetails.open),'aria-controls':'obhod-import',click:function(){self.importDetails.open=!self.importDetails.open;}},'+ Добавить подключение');
@@ -301,11 +336,49 @@ return view.extend({
     this.importDetails.addEventListener('toggle',function(){self.importToggle.setAttribute('aria-expanded',String(self.importDetails.open));});
     this.panels.connections.appendChild(E('div',{'class':'ob-section-toolbar'},[
       E('div',{},[E('h3',{},'Маршруты и серверы'),E('p',{'class':'ob-help'},'Управляйте группой автовыбора и основным подключением.')]),this.importToggle]));
+    this.subscriptionInfo = E('strong', { 'class': 'ob-subscription-host' });
+    this.subscriptionCount = E('span', { 'class': 'ob-counter' });
+    this.subscriptionTimes = E('div', { 'class': 'ob-help ob-subscription-times' });
+    this.subscriptionStatus = E('p', { 'class': 'ob-help', 'aria-live': 'polite' });
+    this.subscriptionMode = E('select', { change: function() {
+      self.subscription.autoUpdate = self.subscriptionMode.value === 'auto';
+      self.markDirty();
+    } }, [E('option', { value: 'auto' }, 'По расписанию'), E('option', { value: 'manual' }, 'Только вручную')]);
+    this.subscriptionInterval = E('select', { change: function() {
+      self.subscription.intervalHours = Number(self.subscriptionInterval.value);
+      self.markDirty();
+    } }, [[1, 'Каждый час'], [3, 'Каждые 3 часа'], [6, 'Каждые 6 часов'], [12, 'Каждые 12 часов'], [24, 'Раз в сутки']]
+      .map(function(item) { return E('option', { value: item[0] }, item[1]); }));
+    this.subscriptionIntervalField = field('Периодичность', this.subscriptionInterval);
+    this.subscriptionRefresh = E('button', { type: 'button', 'class': 'cbi-button ob-button',
+      click: function() { return self.refreshSubscription(); } }, 'Обновить сейчас');
+    this.subscriptionDetach = E('button', { type: 'button', 'class': 'cbi-button ob-button', click: function() {
+      self.collectSelection(); self.subscription = null; self.renderTunnels(); self.markDirty();
+    } }, 'Отвязать подписку');
+    this.subscriptionEmpty = E('div', { 'class': 'ob-subscription-empty' }, [
+      E('p', { 'class': 'ob-help' }, 'Подключите HTTPS-подписку VLESS для синхронизации списка серверов.'),
+      E('button', { type: 'button', 'class': 'cbi-button ob-button', click: function() {
+        self.importMode.value = 'managed-subscription';
+        self.importDetails.open = true;
+        self.importText.focus();
+      } }, 'Подключить подписку')]);
+    this.subscriptionBody = E('div', { 'class': 'ob-subscription-body' }, [
+      E('div', { 'class': 'ob-subscription-top' }, [
+        E('div', { 'class': 'ob-subscription-source' }, [this.subscriptionInfo, this.subscriptionCount]),
+        E('div', { 'class': 'ob-subscription-fields' }, [field('Режим обновления', this.subscriptionMode), this.subscriptionIntervalField])
+      ]),
+      this.subscriptionTimes, this.subscriptionStatus,
+      E('div', { 'class': 'ob-inline-actions' }, [this.subscriptionRefresh, this.subscriptionDetach])]);
+    this.subscriptionCard = card('Подписка V2Ray', '', [this.subscriptionEmpty, this.subscriptionBody]);
+    this.subscriptionCard.classList.add('ob-subscription-card');
+    this.panels.connections.appendChild(this.subscriptionCard);
     this.panels.connections.appendChild(this.importDetails);
     var connectionGrid = E('div', { 'class': 'ob-connections-grid' });
     connectionGrid.appendChild(card('Выбор маршрута', '', [field('Основное подключение', this.active),
       switchField('Автоматический выбор', this.group, 'Все выбранные туннели используют общие правила. Обход переключится на рабочее соединение.'), this.autoFields,
-      field('URL проверки соединений',this.testUrl,'Обычно адрес с ответом HTTP 204. Не все сайты доступны с каждого VPN-адреса.') ]));
+      field('URL проверки соединений',this.testUrl,'Обычно адрес с ответом HTTP 204. Не все сайты доступны с каждого VPN-адреса.'),
+      field('Считать замер устаревшим через (мин)',this.staleMinutes,'1–1440 минут. Оставьте поле пустым для интервала автовыбора или 90 секунд при отдельной проверке.'),
+      E('div',{'class':'ob-inline-actions'},[this.staleAgeSave,this.staleAgeMessage]) ]));
     connectionGrid.appendChild(card('Подключения', 'Для автоматического выбора отметьте минимум два подключения.', [
       E('div', { 'class': 'ob-list-toolbar' }, [E('div',{'class':'ob-inline-actions'},[this.serverFilterAll,this.serverFilterSelected]),E('label', { 'class': 'ob-check-label' }, [this.all, E('span', {}, 'Выбрать все')])]),
       E('div',{'class':'ob-search'},this.serverSearch), this.list, this.serverEmpty,
@@ -333,12 +406,12 @@ return view.extend({
     this.panels.protocols.appendChild(protocolGrid);
     var networkGrid=E('div',{'class':'ob-columns ob-network-grid'});
     networkGrid.appendChild(card('Локальная сеть', 'Трафик каких интерфейсов нужно обрабатывать. WAN обычно добавлять не нужно.', [field('Добавить интерфейс',this.interfaceSelect),field('Выбранные устройства / ручной ввод', this.interfaces, 'Обычно br-lan. Несколько имён укажите через запятую.')]));
-    this.dnsSingleFields = E('div',{'class':'ob-grid'},[field('Провайдер',this.dnsPreset),field('Протокол',this.dnsProtocol),field('DNS-сервер',this.dnsServer),field('Bootstrap IPv4',this.dnsBootstrap),this.dnsPathField]);
-    this.dnsPoolFields = E('div',{},[field('DNS-серверы группы',this.dnsUpstreams,'От двух до четырёх серверов, по одному в строке: IP, udp://, tcp://, tls:// или https:// с путём DoH. В режиме основного и резервных первый сервер — основной.'),
+    this.dnsSingleFields = E('div',{'class':'ob-grid'},[field('Провайдер',this.dnsPreset),field('Протокол',this.dnsProtocol),field('DNS-сервер',this.dnsServer),this.dnsPathField]);
+    this.dnsPoolFields = E('div',{},[field('DNS-серверы группы',this.dnsUpstreams,'От двух до четырёх серверов, по одному в строке. Форматы tls:// и https://. В режиме основного и резервных первый сервер — основной.'),
       E('p',{'class':'ob-note'},'Основной и резервные: каждый запрос начинается с первого сервера; следующий используется только при сетевой ошибке, тайм-ауте или повреждённом ответе. Любой корректный DNS-ответ, включая NXDOMAIN, пустой ответ, REFUSED, SERVFAIL и адрес блокировки, возвращается без опроса резервных. Резервные тоже должны поддерживать нужную фильтрацию на случай отказа основного.'),
       E('p',{'class':'ob-note'},'Параллельный и автоматический режимы могут предпочесть ответ другого сервера, включая обход блокировки NXDOMAIN или пустым ответом. Используйте в этих режимах только серверы с одинаковой политикой фильтрации.'),
-      field('Bootstrap DNS',this.dnsBootstrapServers,'До четырёх IP-адресов, по одному в строке. Разрешают имена DNS-серверов, серверов туннелей и узлов загрузки списков. При нескольких адресах используется тот же режим опроса.')]);
-    this.dnsSettings = E('div',{'class':'ob-dns-settings'},[field('Режим опроса DNS',this.dnsPoolMode),this.dnsSingleFields,this.dnsPoolFields,this.dnsPrepareButton,this.dnsPrepareHint]);
+      ]);
+    this.dnsSettings = E('div',{'class':'ob-dns-settings'},[field('Режим опроса DNS',this.dnsPoolMode),this.dnsSingleFields,this.dnsPoolFields]);
     this.dnsTtlField = field('TTL выбранных доменов, секунд',this.dnsTtl,'Обычно 60. После перезагрузки роутера старые служебные адреса в кэше устройств должны истечь.');
     networkGrid.appendChild(card(this.dnsHeading, 'Роутер отвечает на DNS-запросы устройств локальной сети.', [E('details',{'class':'ob-details ob-dns-explanation'},[E('summary',{},'Как работает DNS и FakeIP'),this.dnsHint]),switchField(this.dnsSwitchCaption,this.dnsEnabled,this.dnsSwitchHelp),
       this.dnsSettings,this.dnsTtlField,
@@ -346,6 +419,11 @@ return view.extend({
     this.panels.network.appendChild(networkGrid);
     this.panels.network.appendChild(E('details',{'class':'ob-accordion'},[E('summary',{},'Дополнительные параметры сети'),E('div',{'class':'ob-accordion-body'},[
       switchField('Настраивать DNS автоматически', this.manageDns, 'При выключении Обход вернёт прежние DNS-серверы. Поддерживается один экземпляр dnsmasq.'),
+      switchField('Блокировать внешний DNS на порту 53', this.strictDns, 'Блокирует UDP и TCP за пределами выбранных LAN-интерфейсов. DNS на самом роутере остаётся доступен.'),
+      field('Bootstrap DoH',this.dnsBootstrapServers,'До восьми серверов по порядку. Укажите известный IP или HTTPS-адрес с закреплённым IP, например https://dns.quad9.net/dns-query @ 9.9.9.9. Пустой список возвращает значения по умолчанию.'),
+      this.dnsCheckButton,this.dnsCheckResult,
+      E('p',{'class':'ob-help'},'Проверяет введённые адреса напрямую с роутера. Сохранять настройки не требуется.'),
+      this.dnsPrepareButton, this.dnsPrepareHint,
       switchField('Перехватывать IPv6', this.ipv6, 'Включайте, если IPv6 используется в вашей сети.'),
       switchField('Отключить QUIC',this.disableQuic,'Отклонять UDP на порту 443, чтобы браузеры использовали TCP. На работу самого туннеля не влияет.'),
       E('details', { 'class': 'ob-details' }, [E('summary', {}, 'Ручная настройка DNS'), E('p', { 'class': 'ob-help' }, 'При выключенной автоматической настройке укажите upstream dnsmasq: 127.0.0.1#1053. Для FakeIP отключите кэш dnsmasq (cachesize=0). Устройства должны использовать DNS этого роутера.')]) ])]));
@@ -374,12 +452,13 @@ return view.extend({
         E('div', { 'class': 'ob-header-status' }, [this.routeDetail,this.state,this.restartButton,this.serviceButton])]),
       E('div',{'class':'ob-page-top'},[E('div',{},[E('p',{'class':'ob-eyebrow'},['Обход / ',this.breadcrumb]),this.pageTitle,this.pageIntro]),this.statusDetail]),
       this.operationNotice,nav, panels, this.footer,E('p',{'class':'ob-footer-note'},'Обход · выборочная маршрутизация для OpenWrt') ]);
-    function changed(event) { if (![self.serverSearch,self.domainSearch,self.domainEntry,self.domainPageSelect].includes(event.target) && !self.panels.protocols.contains(event.target)) self.markDirty(); }
+    function changed(event) { if (![self.serverSearch,self.domainSearch,self.domainEntry,self.domainPageSelect,
+      self.subscriptionMode,self.subscriptionInterval].includes(event.target) && !self.panels.protocols.contains(event.target)) self.markDirty(); }
     this.root.addEventListener('input',changed);this.root.addEventListener('change',changed);
     this.renderTunnels();
     this.updatePresets(); this.updateCoreVersions(); this.updateProtocolHelp(); this.updateDnsFields(); this.selectTab('overview');
-    this.updateStatus(data[0]);
     this.captureDraft();
+    this.updateStatus(data[0]);
     poll.add(function() { return status().then(function(value) { self.updateStatus(value); if(self.activeTab==='diagnostics') return self.refreshDiagnostics(); }).catch(function() {
       self.statusDetail.textContent = self.lastStatus.updateBusy ? 'Переподключаемся после обновления…' : 'Не удалось получить состояние. Повторяем запрос…';
     }); }, 5);
@@ -393,7 +472,7 @@ return view.extend({
     this.serviceButton.textContent = value.running || value.enabled ? 'Выключить' : 'Включить';
     this.serviceButton.disabled = !!(value.coreBusy || value.updateBusy || value.jobBusy || (!value.running && !value.enabled && (!value.configured || !value.version)));
     this.serviceButton.title = !value.configured ? 'Сначала сохраните подключение.' : 'Включение использует сохранённые настройки.';
-    this.statusDetail.textContent = value.error || (value.jobBusy ? value.jobMessage : '') || value.version || 'Сначала установите ядро протоколов';
+    this.statusDetail.textContent = value.error || (value.jobBusy && value.jobAction !== 'subscription-refresh' ? value.jobMessage : '') || value.version || 'Сначала установите ядро протоколов';
     this.statusDetail.classList.toggle('is-error',!!value.error);
     var telemetry = this.routeTelemetry(value, Date.now()/1000);
     this.liveRoute.textContent = !value.running ? 'Маршрут неактивен' : value.routeName || 'Проверяем маршрут…';
@@ -402,6 +481,8 @@ return view.extend({
     this.overviewLiveDelay.textContent = this.liveDelay.textContent;
     this.routeDetail.title = telemetry.title;
     this.routeChecked.textContent=value.running?telemetry.title:'Маршрут неактивен';
+    this.routeStale.textContent=value.running && telemetry.stale?'Замер устарел':'';
+    this.routeFailure.textContent=value.running?telemetry.failure:'';
     this.coreState.textContent = (value.coreFlavor || (value.version ? 'Своё ядро sing-box' : 'Ядро не установлено')) + (value.version?' · '+value.version.replace(/^sing-box version /,''):'')
       + (value.coreMessage ? ' · ' + value.coreMessage : '');
     this.installedCore.textContent=value.version || 'Не установлено';
@@ -427,16 +508,37 @@ return view.extend({
   },
 
   routeTelemetry: function(value, now) {
-    var measured = Number(value.routeCheckedAt), received = Number(value.routeReceivedAt);
-    var age = now - measured, readAge = now - received;
-    var known = value.routeKnown === true && measured > 0;
-    var fresh = known && age >= -5 && age <= Number(value.routeMaxAge) && received > 0 && readAge >= -5 && readAge < 90;
-    var label = !known ? 'нет замера' : !fresh ? 'замер устарел' : value.routeOk ? (value.routeDelay !== '' ? value.routeDelay + ' мс' : 'нет замера') : 'нет ответа';
-    var title = known ? 'Замер: ' + this.formatSystemTime(measured,false) : 'Ожидаем замер ядра.';
-    if (received > 0) title += ' Получено: ' + this.formatSystemTime(received,false) + '.';
-    if (Number(value.routeDiagnosedAt) > 0) title += ' Явная диагностика.';
-    if (!fresh) title += ' Активная HTTPS-проверка доступна в диагностике.';
-    return { label: label, title: title };
+    var measured = Number(value.routeCheckedAt), delay = Number(value.routeDelay);
+    var known = measured > 0 && delay > 0;
+    var label = 'Успешных замеров нет';
+    var age = Math.floor(now - measured), limit = Number(value.routeStaleMinutes) * 60 || Number(value.routeMaxAge);
+    if (known) {
+      var seconds = Math.max(0, age), unit = seconds >= 3600 ? 'hour' : seconds >= 60 ? 'minute' : 'second';
+      var amount = Math.floor(seconds / (unit === 'hour' ? 3600 : unit === 'minute' ? 60 : 1));
+      var relative = new Intl.RelativeTimeFormat('ru-RU', {style:'short'}).format(-amount, unit);
+      label = delay + ' мс · ' + this.formatSystemTime(measured,false) + ' · ' + relative;
+    }
+    var failure = Number(value.routeFailedAt) > 0 ? 'Последняя HTTPS-проверка не удалась'
+      : value.routeHistoryUnavailable ? 'У ядра нет нового результата проверки' : '';
+    return { label:label, title:'Задержка по HTTPS', stale:known && (age < -5 || age > limit), failure:failure };
+  },
+
+  saveRouteStaleAge: function() {
+    var self = this;
+    var minutes = this.staleMinutes.value;
+    if (!this.staleMinutes.validity.valid) {
+      this.staleMinutes.reportValidity();
+      return Promise.resolve();
+    }
+    this.staleAgeSave.disabled = true;
+    this.staleAgeMessage.textContent = '';
+    return routeStaleAge(minutes).then(function(result) {
+      if (!result.ok) throw new Error(result.error || 'Не удалось сохранить порог замера.');
+      self.staleAgeMessage.textContent = 'Порог сохранён';
+      return status().then(function(value) { self.updateStatus(value); });
+    }).catch(function(error) {
+      self.staleAgeMessage.textContent = error.message;
+    }).finally(function() { self.staleAgeSave.disabled = false; });
   },
 
   updateControls: function() {
@@ -444,8 +546,9 @@ return view.extend({
     var state = this.lastStatus, busy = !!(state.updateBusy || state.coreBusy || state.jobBusy);
     this.dnsPrepareButton.hidden = state.dnsPoolReady === true;
     this.dnsPrepareButton.disabled = busy;
+    this.updateSubscription(state, busy);
     this.dnsPrepareHint.textContent = state.dnsPoolReady ? 'Компонент DNS готов.' : 'Для DNS один раз установите небольшой дополнительный компонент из репозитория OpenWrt.';
-    this.operationNotice.hidden=!busy;
+    this.operationNotice.hidden=!busy || (!state.coreBusy && !state.updateBusy && state.jobAction === 'subscription-refresh');
     this.operationTitle.textContent=state.coreBusy?(state.coreAction==='remove'?'Удаление ядра':'Установка ядра протоколов'):state.updateBusy?'Обновление Обхода':state.jobAction==='restart'?'Перезапуск службы':'Операция службы';
     this.operationMessage.textContent=((state.coreBusy?state.coreMessage:state.updateBusy?state.updateMessage:state.jobMessage) || 'Выполняется операция…')
       + (state.coreBusy?' Переключение разделов и редактирование доступны. Сохранить настройки и включить службу можно после установки.':'');
@@ -519,9 +622,9 @@ return view.extend({
     var enabled = checked(this.dnsEnabled);
     this.dnsHeading.textContent='DNS и маршрутизация FakeIP';
     this.dnsSwitchCaption.textContent='Настроить общий DNS';
-    this.dnsSwitchHelp.textContent=this.dnsPoolMode.value==='single'?'Этот сервер используется для обычных доменов. По умолчанию — UDP 1.1.1.1.':'Для обычных доменов используется группа DNS. DNS выбранных сайтов сохраняет маршрут через туннель.';
+    this.dnsSwitchHelp.textContent='По умолчанию обычные домены разрешаются через Cloudflare DoH, а выбранные — через Google DoH в туннеле.';
     this.dnsHint.textContent='Выбранные домены сначала проверяются настроенным DNS через туннель. Служебный IP выдаётся только после разрешающего ответа; блокировки DNS сохраняются. Обычные сайты получают реальные адреса и идут напрямую. Устройства должны использовать DNS роутера; соответствия хранятся в /tmp.';
-    [this.dnsPreset,this.dnsProtocol,this.dnsServer,this.dnsBootstrap,this.dnsPath,this.dnsPoolMode,this.dnsUpstreams,this.dnsBootstrapServers].forEach(function(input){input.disabled=!enabled;});
+    [this.dnsPreset,this.dnsProtocol,this.dnsServer,this.dnsPath,this.dnsPoolMode,this.dnsUpstreams].forEach(function(input){input.disabled=!enabled;});
     this.dnsSingleFields.hidden = this.dnsPoolMode.value !== 'single';
     this.dnsPoolFields.hidden = this.dnsPoolMode.value === 'single';
     this.dnsTtl.disabled=false;this.dnsTtlField.hidden=false;
@@ -542,8 +645,8 @@ return view.extend({
 
   applyDnsPreset: function() {
     var preset=DNS_PRESETS[this.dnsPreset.value], protocol=this.dnsProtocol.value;
-    if(preset) { this.dnsServer.value=protocol==='https'?preset.https[0]:protocol==='tls'?preset.tls:preset.plain;
-      this.dnsBootstrap.value=preset.bootstrap; this.dnsPath.value=protocol==='https'?preset.https[1]:'/dns-query'; }
+    if(preset) { this.dnsServer.value=protocol==='https'?preset.https[0]:preset.tls;
+      this.dnsPath.value=protocol==='https'?preset.https[1]:'/dns-query'; }
     this.updateDnsFields();
   },
 
@@ -565,10 +668,11 @@ return view.extend({
       self.diagnosticSummary.textContent=checks.length?passed+' из '+checks.length+' пройдено':'Нет результатов';
       self.diagnosticSummary.classList.toggle('ob-badge-green',checks.length>0 && passed===checks.length);
       checks.forEach(function(check){
-        var title=[E('strong',{},check.name),E('span',{'class':check.ok?'ob-check-ok':'ob-check-fail'},check.ok?'✓':'✕')];
+        var title=[E('strong',{},check.name),E('span',{'class':check.ok===true?'ob-check-ok':check.ok===false?'ob-check-fail':'ob-help'},
+          check.ok===true?'✓':check.ok===false?'✕':'○')];
         self.diagnosticRows.appendChild(check.ok
           ?E('details',{'class':'ob-diagnostic-row is-ok'},[E('summary',{},title),E('p',{'class':'ob-help'},check.message)])
-          :E('div',{'class':'ob-diagnostic-row is-fail'},title.concat([E('p',{'class':'ob-help'},check.message)])));
+          :E('div',{'class':check.ok===false?'ob-diagnostic-row is-fail':'ob-diagnostic-row'},title.concat([E('p',{'class':'ob-help'},check.message)])));
         self.diagnosticDetails.appendChild(E('div',{'class':'ob-kv'},[E('span',{},check.name),E('span',{},check.message)]));
       });
       if(!checks.length)self.diagnosticRows.appendChild(E('p',{'class':'ob-help'},'Проверка ещё не выполнена.'));
@@ -587,9 +691,10 @@ return view.extend({
     if(!relevant.length)relevant=[{name:'DNS роутера'},{name:'Перехват трафика'},{name:'HTTPS через подключение'}];
     relevant.forEach(function(check){this.healthRows.appendChild(E('div',{'class':'ob-health-item'},[
       E('span',{'class':check.ok===true?'ob-check-ok':check.ok===false?'ob-check-fail':'ob-help'},check.ok===true?'✓':check.ok===false?'✕':'○'),E('span',{},check.name)]));},this);
-    var failed=checks.some(function(check){return !check.ok;});
-    this.healthBadge.textContent=!state.running?'Служба выключена':!checks.length?'Нет результатов':failed?'Требует внимания':'Проверки пройдены';
-    this.healthBadge.classList.toggle('ob-badge-green',!!state.running && checks.length>0 && !failed);
+    var failed=checks.some(function(check){return check.ok===false;});
+    var pending=checks.some(function(check){return check.ok==null;});
+    this.healthBadge.textContent=!state.running?'Служба выключена':!checks.length?'Нет результатов':failed?'Требует внимания':pending?'Ожидается замер':'Проверки пройдены';
+    this.healthBadge.classList.toggle('ob-badge-green',!!state.running && checks.length>0 && !failed && !pending);
     this.healthNote.textContent=checks.length?(result.checkedAt?'Последняя диагностика: '+this.formatSystemTime(result.checkedAt,true):'Результаты последней диагностики'):'DNS и HTTPS ещё не проверены. Откройте диагностику.';
   },
 
@@ -773,9 +878,9 @@ return view.extend({
   captureDraft: function() {
     var self=this;
     this.domainDeleted=null;this.domainUndo.hidden=true;this.domainUndoBar.hidden=true;
-    this.savedDraft=JSON.parse(JSON.stringify({profile:this.profile,options:this.options}));
+    this.savedDraft=JSON.parse(JSON.stringify({profile:this.profile,options:this.options,subscription:this.subscription}));
     this.savedFields={};
-    ['active','group','interval','tolerance','testUrl','listInterval','downloadLists','dnsEnabled','dnsPreset','dnsProtocol','dnsServer','dnsBootstrap','dnsPath','dnsPoolMode','dnsUpstreams','dnsBootstrapServers','dnsTtl','verboseLogs','domainText','cidrText','remoteText','interfaces','manageDns','ipv6','disableQuic'].forEach(function(key){
+    ['active','group','interval','tolerance','testUrl','listInterval','downloadLists','dnsEnabled','dnsPreset','dnsProtocol','dnsServer','dnsPath','dnsPoolMode','dnsUpstreams','dnsBootstrapServers','dnsTtl','verboseLogs','domainText','cidrText','remoteText','interfaces','manageDns','strictDns','ipv6','disableQuic'].forEach(function(key){
       self.savedFields[key]={value:self[key].value,checked:self[key].checked};
     });
   },
@@ -783,6 +888,7 @@ return view.extend({
   cancelChanges: function() {
     if(!this.savedDraft)return;
     var self=this, saved=JSON.parse(JSON.stringify(this.savedDraft));this.profile=saved.profile;this.options=saved.options;
+    this.subscription=saved.subscription;
     Object.keys(this.savedFields).forEach(function(key){self[key].value=self.savedFields[key].value;if(typeof self.savedFields[key].checked==='boolean')self[key].checked=self.savedFields[key].checked;});
     Object.keys(this.presetInputs).forEach(function(id){self.presetInputs[id].checked=self.profile.routing.presetIds.includes(id);});
     this.importText.value='';this.domainEntry.value='';this.domainPage=0;this.domainDeleted=null;
@@ -924,19 +1030,24 @@ return view.extend({
 
   renderTunnels: function() {
     var self = this;
+    var managed = new Set(this.subscription ? this.subscription.tunnelIds : []);
     this.active.replaceChildren(); this.list.replaceChildren(); this.tunnelRows = [];
     this.profile.tunnels.forEach(function(tunnel) {
       self.active.appendChild(E('option', { value: tunnel.id }, tunnel.name));
       var input = checkbox(self.profile.routing.failoverTunnelIds.includes(tunnel.id), function() { self.updateAll(); });
       input.setAttribute('aria-label', 'Включить в группу: ' + tunnel.name);
       var address = (tunnel.server || tunnel.endpointHost) + ':' + (tunnel.serverPort || tunnel.endpointPort);
-      var element = E('div', { 'class': 'ob-server' }, [input,
+      var meta = [E('span', { 'class': 'ob-protocol-tag' }, tunnel.type.toUpperCase()), E('span', {}, address)];
+      var subscribed = managed.has(tunnel.id);
+      if (subscribed) meta.push(E('span', { 'class': 'ob-server-source' }, 'Из подписки'));
+      var cells = [input,
         E('div', { 'class': 'ob-server-content' }, [E('strong', { 'class': 'ob-server-name', title: tunnel.name }, tunnel.name),
-          E('div', { 'class': 'ob-server-meta' }, [E('span', { 'class': 'ob-protocol-tag' }, tunnel.type.toUpperCase()), E('span', {}, address)])]),
-        E('button', { type: 'button', 'class': 'ob-delete', title: 'Удалить подключение', 'aria-label': 'Удалить: ' + tunnel.name, click: function() {
+          E('div', { 'class': 'ob-server-meta' }, meta)])];
+      if (!subscribed) cells.push(E('button', { type: 'button', 'class': 'ob-delete', title: 'Удалить подключение', 'aria-label': 'Удалить: ' + tunnel.name, click: function() {
           self.collectSelection(); self.profile.tunnels = self.profile.tunnels.filter(function(item) { return item.id !== tunnel.id; });
           self.renderTunnels(); self.markDirty();
-        } }, '×')]);
+        } }, '×'));
+      var element = E('div', { 'class': 'ob-server' }, cells);
       self.tunnelRows.push({ id: tunnel.id, input: input, element: element, search: (tunnel.name + ' ' + tunnel.type + ' ' + address).toLowerCase() });
       self.list.appendChild(element);
     });
@@ -953,18 +1064,98 @@ return view.extend({
     this.profile.routing.failoverTunnelIds = this.tunnelRows.filter(function(row) { return row.input.checked; }).map(function(row) { return row.id; });
   },
 
+  updateSubscription: function(state, busy) {
+    this.subscriptionEmpty.hidden = !!this.subscription;
+    this.subscriptionBody.hidden = !this.subscription;
+    var self = this, revision = state.subscriptionRevision || '';
+    var stale = revision !== this.subscriptionRevision;
+    if (this.subscription) {
+      var automatic = this.subscription.autoUpdate !== false;
+      this.subscriptionInfo.textContent = new URL(this.subscription.url).hostname;
+      var count = this.subscription.tunnelIds.length;
+      this.subscriptionCount.textContent = count + ' ' + ({ one: 'сервер', few: 'сервера', many: 'серверов' }[serverPlural.select(count)] || 'серверов');
+      this.subscriptionMode.value = automatic ? 'auto' : 'manual';
+      this.subscriptionInterval.value = String(this.subscription.intervalHours || 6);
+      this.subscriptionIntervalField.hidden = !automatic;
+      this.subscriptionMode.disabled = busy;
+      this.subscriptionInterval.disabled = busy;
+      var checkedAt = Number(state.subscriptionChecked), nextAt = Number(state.subscriptionNext), times = [];
+      if (checkedAt > 0) times.push('Последняя проверка · ' + this.formatSystemTime(checkedAt, true));
+      var previous = this.savedDraft && this.savedDraft.subscription;
+      var scheduleSaved = previous && previous.url === this.subscription.url &&
+        (previous.autoUpdate !== false) === automatic &&
+        (previous.intervalHours || 6) === (this.subscription.intervalHours || 6);
+      if (automatic && scheduleSaved && !stale && nextAt > 0)
+        times.push('Следующая проверка · ' + this.formatSystemTime(nextAt, true));
+      this.subscriptionTimes.replaceChildren.apply(this.subscriptionTimes, times.map(function(value) { return E('span', {}, value); }));
+      this.subscriptionTimes.hidden = !times.length;
+      this.subscriptionStatus.textContent = stale && this.dirty ? 'Подписка обновилась на роутере. Обновите страницу перед сохранением.'
+        : busy && state.jobAction === 'subscription-refresh' ? state.jobMessage
+        : this.subscriptionRefreshing ? 'Запускаем проверку подписки…'
+        : !scheduleSaved ? 'Сохраните изменения, чтобы применить расписание.'
+        : state.subscriptionPending && state.subscriptionState !== 'error' ? 'Список сохранён. Новые маршруты будут доступны при следующем запуске Обхода.'
+        : state.subscriptionMessage || '';
+      if (this.subscription.pendingAutoGroup && !stale && !busy)
+        this.subscriptionStatus.textContent += ' Автовыбор возобновится, когда в подписке появятся другие серверы.';
+      this.subscriptionStatus.classList.toggle('is-error', state.subscriptionState === 'error' || (stale && this.dirty));
+      this.subscriptionStatus.hidden = !this.subscriptionStatus.textContent;
+      this.subscriptionRefresh.disabled = !this.canRefreshSubscription(state);
+      this.subscriptionRefresh.title = this.dirty ? 'Сначала сохраните или отмените изменения.' : '';
+      this.subscriptionDetach.disabled = busy || this.subscriptionRefreshing || stale;
+    }
+    if (!stale || this.dirty || busy || this.subscriptionLoading) return;
+    this.subscriptionLoading = true;
+    fs.read('/etc/obhod/settings.json').then(function(text) {
+      var saved = JSON.parse(text);
+      if (self.dirty || saved.subscriptionRevision !== revision) return;
+      self.profile = core.validate(saved.profile);
+      self.subscription = saved.subscription || null;
+      self.subscriptionRevision = saved.subscriptionRevision;
+      self.group.checked = self.profile.routing.failoverEnabled;
+      self.renderTunnels(); self.captureDraft(); self.updateControls();
+    }).catch(function() {
+      self.subscriptionStatus.textContent = 'Не удалось перечитать подписку. Обновите страницу.';
+    }).finally(function() { self.subscriptionLoading = false; });
+  },
+
+  canRefreshSubscription: function(state) {
+    return this.subscription && !this.dirty && !this.subscriptionRefreshing &&
+      !state.coreBusy && !state.updateBusy && !state.jobBusy &&
+      (state.subscriptionRevision || '') === this.subscriptionRevision;
+  },
+
+  refreshSubscription: function() {
+    if (!this.canRefreshSubscription(this.lastStatus)) return Promise.resolve();
+    var self = this;
+    this.subscriptionRefreshing = true;
+    this.updateControls();
+    return this.operation(function() { return service('subscription-refresh'); }).finally(function() {
+      self.subscriptionRefreshing = false;
+      self.updateControls();
+    });
+  },
+
   importConnections: function() {
     var self = this, text = this.importText.value.trim(), mode = this.importMode.value;
+    var managed = mode === 'managed-subscription';
     return Promise.resolve().then(function() {
-      if (mode === 'subscription' && /^https?:\/\/\S+$/i.test(text)) {
-        return subscription(text).then(function(result) {
+      if (managed) {
+        if (self.subscription) throw new Error('Сначала отключите текущую подписку, чтобы добавить другую.');
+        var url;
+        try { url = new URL(text); } catch (_) {}
+        if (!url || url.protocol !== 'https:' || url.username || url.password || url.hash || text.length > 4096)
+          throw new Error('Укажите HTTPS-ссылку подписки VLESS.');
+        text = url.href;
+      }
+      if ((mode === 'subscription' || managed) && /^https?:\/\/\S+$/i.test(text)) {
+        return subscription(text, managed).then(function(result) {
           if (!result.ok) throw new Error(result.error);
-          return new TextDecoder().decode(Uint8Array.from(atob(result.base64), function(character) { return character.charCodeAt(0); }));
+          return managed ? result.tunnels : new TextDecoder().decode(Uint8Array.from(atob(result.base64), function(character) { return character.charCodeAt(0); }));
         });
       }
       return text;
     }).then(function(source) {
-      var incoming = mode === 'wireguard' ? [core.parseWireGuard(source, 'WireGuard')]
+      var incoming = managed ? source : mode === 'wireguard' ? [core.parseWireGuard(source, 'WireGuard')]
         : (mode === 'connection' ? [core.parseUri(source)] : core.parseSubscription(source));
       if (incoming.some(function(tunnel) { return tunnel.type === 'awg'; })) throw new Error('AmneziaWG пока не поддерживается пакетом OpenWrt.');
       if (incoming.some(function(tunnel) { return tunnel.type === 'wireguard'; }) && self.lastStatus.wireguard === false) {
@@ -972,6 +1163,12 @@ return view.extend({
       }
       var result = core.mergeSubscription(self.profile.tunnels, incoming);
       self.collectSelection(); self.profile.tunnels.push.apply(self.profile.tunnels, result.tunnels);
+      if (managed) {
+        var matched = new Map(self.profile.tunnels.map(function(tunnel) { return [core.connectionIdentity(tunnel), tunnel.id]; }));
+        self.subscription = { url: text, tunnelIds: Array.from(new Set(incoming.map(function(tunnel) {
+          return matched.get(core.connectionIdentity(tunnel));
+        }))) };
+      }
       if (!self.profile.routing.activeTunnelId && self.profile.tunnels.length) self.profile.routing.activeTunnelId = self.profile.tunnels[0].id;
       self.importText.value = ''; self.importDetails.open = false; self.renderTunnels(); self.markDirty();
       ui.addNotification(null, E('p', {}, 'Добавлено: ' + result.tunnels.length + '. Дубликатов: ' + result.duplicates + '. Сохраните настройки.'), 'info');
@@ -985,6 +1182,31 @@ return view.extend({
       if (!result.ok) throw new Error(result.error || 'Операция не завершена.');
       return status().then(function(value) { self.updateStatus(value); return true; });
     }).catch(function(error) { ui.addNotification(null, E('p', {}, error.message), 'error'); return false; }).finally(function() { ui.hideModal(); });
+  },
+
+  checkDnsSettings: function() {
+    var self = this;
+    this.dnsCheckResult.textContent = 'Проверяем DNS-серверы…';
+    return Promise.resolve().then(function() {
+      var upstreams = [];
+      if (checked(self.dnsEnabled)) {
+        if (self.dnsPoolMode.value !== 'single') {
+          upstreams = self.dnsUpstreams.value.split(/\r?\n/).map(function(value){return value.trim();}).filter(Boolean);
+        } else {
+          var host = self.dnsServer.value.trim();
+          if (host.includes(':') && host[0] !== '[') host = '['+host+']';
+          upstreams = [self.dnsProtocol.value+'://'+host+(self.dnsProtocol.value==='https'?self.dnsPath.value.trim():'')];
+        }
+      }
+      return dnsCheck(JSON.stringify({bootstrap:core.bootstrapAddresses(self.dnsBootstrapServers.value),upstreams:upstreams}));
+    }).then(function(reply) {
+      if (!reply.ok) throw new Error(reply.error || 'Не удалось проверить DNS-серверы.');
+      self.dnsCheckResult.replaceChildren.apply(self.dnsCheckResult, reply.results.map(function(result) {
+        var label = result.kind==='bootstrap' ? 'Bootstrap DoH' : 'DNS-сервер';
+        var message = result.ok ? result.ms+' мс' : result.rcode===undefined ? 'нет ответа' : 'DNS-ответ без адреса (код '+result.rcode+')';
+        return E('div',{'class':result.ok?'':'is-error'},label+' '+result.number+' · '+message);
+      }));
+    }).catch(function(error) { self.dnsCheckResult.textContent = error.message; });
   },
 
   save: function(run) {
@@ -1005,7 +1227,6 @@ return view.extend({
       self.profile.routing.dnsResolverEnabled = checked(self.dnsEnabled);
       self.profile.routing.dnsProtocol = self.dnsProtocol.value;
       self.profile.routing.dnsServer = self.dnsServer.value.trim();
-      self.profile.routing.dnsBootstrap = self.dnsBootstrap.value.trim();
       self.profile.routing.dnsPath = self.dnsPath.value.trim();
       self.profile.routing.dnsTtl = Number(self.dnsTtl.value);
       self.profile.routing.enableDiagnostics = checked(self.verboseLogs);
@@ -1014,17 +1235,23 @@ return view.extend({
       self.profile.routing.remoteLists = lines(self.remoteText.value).map(function(url, index) {
         return { id: 'remote-' + index, name: 'Внешний список ' + (index + 1), enabled: true, kind: 'domains', url: url };
       });
-      self.options = { interfaces: lines(self.interfaces.value), manageDns: checked(self.manageDns), ipv6: checked(self.ipv6),disableQuic:checked(self.disableQuic),downloadListsViaProxy:checked(self.downloadLists),
+      self.options = { interfaces: lines(self.interfaces.value), manageDns: checked(self.manageDns), strictDns:checked(self.strictDns), ipv6: checked(self.ipv6),disableQuic:checked(self.disableQuic),downloadListsViaProxy:checked(self.downloadLists),
         dnsPoolMode:self.dnsPoolMode.value,dnsUpstreams:self.dnsUpstreams.value.split(/\r?\n/).map(function(v){return v.trim();}).filter(Boolean),
-        dnsBootstrapServers:self.dnsBootstrapServers.value.split(/\r?\n/).map(function(v){return v.trim();}).filter(Boolean) };
+        bootstrapDoH:core.bootstrapAddresses(self.dnsBootstrapServers.value) };
       self.profile = core.validate(self.profile);
       Object.keys(self.presetInputs).forEach(function(id) { self.presetInputs[id].checked = self.profile.routing.presetIds.includes(id); });
       var config = core.generate(self.profile, self.options);
-      var payload = JSON.stringify({ version: 1, profile: self.profile, options: self.options, config: config });
+      var payload = JSON.stringify({ version: 1, profile: self.profile, options: self.options, config: config,
+        subscription: self.subscription || undefined, subscriptionRevision: self.subscriptionRevision || undefined });
       if (new TextEncoder().encode(payload).length > 196608) {
         throw new Error('Профиль превышает 192 КБ. Удалите неиспользуемые подключения.');
       }
-      return self.operation(function() { return self.uploadSettings(payload, !!run); }).then(function(success) { if (success) { self.markDirty(true); self.updatePresets();self.renderDomains();self.captureDraft(); } });
+      return self.operation(function() {
+        return self.uploadSettings(payload, !!run).then(function(result) {
+          if (result.ok && result.subscriptionRevision) self.subscriptionRevision = result.subscriptionRevision;
+          return result;
+        });
+      }).then(function(success) { if (success) { self.markDirty(true); self.updatePresets();self.renderDomains();self.captureDraft();self.updateControls(); } });
     }).catch(function(error) { ui.addNotification(null, E('p', {}, error.message), 'error'); });
   },
 

@@ -1,0 +1,22 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+url=$1
+output=$2
+[ "${#url}" -le 4096 ] || exit 1
+case "$url" in
+	https://*|HTTPS://*) ;;
+	http://*) [ "${3:-}" != managed ] || exit 1 ;;
+	*) exit 1 ;;
+esac
+shift 2
+if [ "${1:-}" = managed ]; then
+	set -- --proto '=https' --proto-redir '=https'
+else
+	set --
+fi
+(
+	ulimit -c 0
+	ulimit -f 256
+	/usr/libexec/obhod/secure-fetch "$@" --max-time 12 --max-filesize 131072 \
+		--user-agent 'v2rayN/Obhod' --output "$output" -- "$url"
+) 2>/dev/null && [ "$(wc -c < "$output")" -le 131072 ]

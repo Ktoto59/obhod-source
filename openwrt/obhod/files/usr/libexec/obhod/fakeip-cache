@@ -1,0 +1,29 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+set -eu
+umask 077
+runtime=/var/run/obhod/dns-cache.db
+database=/etc/obhod/fakeip-cache.db
+case "$1" in seed|attach) ;; *) exit 2 ;; esac
+if [ -L "$runtime" ]; then
+    [ "$(readlink "$runtime")" = "$database" ]
+    exit $?
+fi
+[ ! -L "$database" ]
+# During upgrade the old core can still have this inode open. Seed only a
+# byte-stable bbolt generation. Never rename the open DB or change its path.
+if [ -s "$runtime" ] && ! cmp -s "$runtime" "$database"; then
+    stage=$(mktemp "${database}.XXXXXX")
+    trap 'rm -f "$stage"' EXIT
+    digest=$(sha256sum "$runtime")
+    cp "$runtime" "$stage"
+    [ "$digest" = "$(sha256sum "$runtime")" ]
+    [ "${digest%% *}" = "$(sha256sum "$stage" | cut -d' ' -f1)" ]
+    mv -f "$stage" "$database"
+    sync
+fi
+[ "$1" = attach ] || exit 0
+# Only the starting worker attaches, before launching its sing-box process.
+# Keep the legacy pathname for saved profiles and procd respawns.
+ln -sf "$database" "$runtime.link"
+mv -f "$runtime.link" "$runtime"

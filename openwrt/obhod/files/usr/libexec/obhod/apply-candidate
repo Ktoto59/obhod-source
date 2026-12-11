@@ -1,0 +1,74 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+# Called with the Obhod operation lease already held.
+umask 077
+STATE=/etc/obhod/settings.json
+RUN=/var/run/obhod
+CONTROL=/usr/libexec/obhod/control
+candidate=$1
+requested_start=$2
+mode=${3:-apply}
+previous=
+staged=
+check=
+prior_config=
+route_snapshot=
+cleanup() { rm -f "$previous" "$staged" "$check" "$prior_config" "$route_snapshot"; }
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+fail() { printf '%s\n' "$1"; exit 1; }
+
+check=$(mktemp "$RUN/check.XXXXXX") || exit 1
+jsonfilter -i "$candidate" -e '@.config' > "$check" 2>/dev/null || exit 1
+if [ -x /usr/libexec/obhod/prepare-config ]; then
+	if ! reason=$(/usr/libexec/obhod/prepare-config validate "$candidate" 9>&- 2>/dev/null); then
+		fail "${reason:-Ядро отклонило конфигурацию.} Прежние настройки сохранены."
+	fi
+else
+	/usr/bin/sing-box check -c "$check" 9>&- >/dev/null 2>&1 ||
+		fail 'Ядро отклонило конфигурацию; прежние настройки сохранены.'
+fi
+restart=1
+if [ "$mode" != apply ] && [ -s "$STATE" ]; then
+	prior_config=$(mktemp "$RUN/check.XXXXXX") || exit 1
+	jsonfilter -i "$STATE" -e '@.config' > "$prior_config" 2>/dev/null || exit 1
+	if ucode /usr/libexec/obhod/settings-equal.uc "$prior_config" "$check"; then restart=0; fi
+fi
+
+was_running=0
+[ ! -f "$RUN/ready" ] || was_running=1
+old_enabled=$(uci -q get obhod.main.enabled || echo 0)
+if [ "$mode" = refresh ] && [ -s "$RUN/config.json" ] && [ ! -s "$RUN/active-route.json" ]; then
+	route_snapshot=$(mktemp "$RUN/active-route.XXXXXX") || exit 1
+	ucode /usr/libexec/obhod/inspect.uc snapshot "$STATE" > "$route_snapshot" &&
+		mv "$route_snapshot" "$RUN/active-route.json" || exit 1
+fi
+if [ "$mode" != refresh ] && [ -f "$STATE" ]; then
+	previous=$(mktemp /etc/obhod/previous.XXXXXX) || exit 1
+	cp "$STATE" "$previous" || exit 1
+fi
+staged=$(mktemp /etc/obhod/settings.XXXXXX) || exit 1
+cp "$candidate" "$staged" && mv "$staged" "$STATE" ||
+	fail 'Не удалось сохранить настройки.'
+if [ "$mode" = refresh ]; then
+	# The validated list is durable. A running sing-box owns its outbound
+	# instances and sockets until the next normal service start.
+	if [ "$restart" = 1 ] && [ -s "$RUN/config.json" ]; then : > "$RUN/subscription-pending"; fi
+	exit 0
+fi
+if [ "$requested_start" = true ] || { [ "$restart" = 1 ] && [ "$was_running" = 1 ]; }; then
+	"$CONTROL" start
+	start_result=$?
+	if [ "$start_result" = 3 ] && [ "$was_running" = 0 ]; then
+		fail 'Профиль сохранён. Bootstrap DoH недоступен. Служба остаётся включённой и ожидает восстановления DNS.'
+	fi
+	if [ "$start_result" != 0 ]; then
+		if [ -n "$previous" ]; then mv "$previous" "$STATE" || fail 'Не удалось вернуть предыдущие настройки.'
+		else rm -f "$STATE"; fi
+		uci set "obhod.main.enabled=$old_enabled"; uci commit obhod
+		if [ "$was_running" = 1 ]; then
+			"$CONTROL" start || fail 'Предыдущие настройки возвращены. Не удалось восстановить службу; проверьте журнал.'
+		fi
+		fail 'Запуск не удался; предыдущие настройки возвращены.'
+	fi
+fi

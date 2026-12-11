@@ -85,4 +85,4 @@ async function loadSubscription(source, { fetchImpl = fetch } = {}) {
   }
 }
 
-module.exports = { MAX_SUBSCRIPTION_BYTES, MAX_SUBSCRIPTION_CONNECTIONS, parseSubscription, loadSubscription, mergeSubscription };
+module.exports = { MAX_SUBSCRIPTION_BYTES, MAX_SUBSCRIPTION_CONNECTIONS, parseSubscription, loadSubscription, mergeSubscription, connectionIdentity };

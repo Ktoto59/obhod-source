@@ -64,6 +64,7 @@ app.whenReady().then(async () => {
       const updateRequests = [];
       const coreRequests = [], coreVersionRequests=[];let removals=0,modalNodes=[];
       let jobBusy=false, jobState='', logBody='WARN: тестовая запись\\n';
+      let refreshPending=false, rejectRefresh=false;
       const serviceRequests=[], diagnosticRequests=[];
       const notifications = [];
       function E(tag, attrs, children) {
@@ -95,6 +96,7 @@ app.whenReady().then(async () => {
           if (failStatus) throw new Error('No related RPC reply');
           return { dnsPoolReady, running, configured: true, version: 'sing-box version 1.12.22', coreFlavor, coreBusy, wireguard,
             obhodVersion:appVersion, updateBusy, updateAvailable, updateState, availableVersion:'0.1.7',jobBusy,jobState,
+            ...(refreshPending ? {jobAction:'subscription-refresh', jobMessage:'Проверяем подписку…'} : {}),
             routeName:'Сервер из работающего ядра',routeDelay:'83',routeOk:true,routeKnown:true,routeMaxAge:90,
             routeCheckedAt:Math.floor(Date.now()/1000),routeReceivedAt:Math.floor(Date.now()/1000) };
         }
@@ -102,7 +104,16 @@ app.whenReady().then(async () => {
         if(spec.method==='coreVersions') return {versions:['lite','full'].flatMap(profile=>[{profile,value:'1.13.21-obhod.5',recommended:true,downloadBytes:11010846,installedBytes:31160083},{profile,value:'1.13.21-obhod.3',recommended:false,downloadBytes:11000000,installedBytes:31000000}])};
         if(spec.method==='removeCore') {removals++;coreBusy=true;return {ok:true};}
         if(spec.method==='coreSizes') return {lite:{downloadBytes:11010846,installedBytes:31160083},full:{downloadBytes:15601977,installedBytes:44487113}};
-        if(spec.method==='service') {serviceRequests.push(args[0]);if(args[0]==='dns-prepare')dnsPoolReady=true;else running=args[0]==='start' || args[0]==='restart';return {ok:true};}
+        if(spec.method==='service') {
+          serviceRequests.push(args[0]);
+          if(args[0]==='subscription-refresh') {
+            if(rejectRefresh) return {ok:false,error:'Не удалось запустить обновление'};
+            refreshPending=true;jobBusy=true;jobState='running';return {ok:true};
+          }
+          if(args[0]==='dns-prepare') dnsPoolReady=true;
+          else running=args[0]==='start' || args[0]==='restart';
+          return {ok:true};
+        }
         if(spec.method==='diagnose') {diagnosticRequests.push(true);jobBusy=true;jobState='running';return {ok:true};}
         if(spec.method==='diagnostics') return {checks:[{name:'HTTPS через подключение',ok:true,message:'83 мс'},{name:'DNS',ok:false,message:'Нет ответа'}],note:'Проверьте шлюз клиента.'};
         if(spec.method==='logs') {logRequests++;return {text:logBody};}
@@ -111,7 +122,9 @@ app.whenReady().then(async () => {
         if (spec.method === 'installCore') { coreRequests.push(args[0]);coreVersionRequests.push(args[1]); coreBusy = true; return { ok: true }; }
         if (spec.method === 'apply') { assert(args[0]==='' && args[2]==='test-upload','Apply references the staged profile'); applied = JSON.parse(new TextDecoder().decode(Uint8Array.from(staged.join(''),c=>c.charCodeAt(0)))); running = args[1]; saves++; return { ok: true }; }
         if (spec.method === 'stop') { running = false; return { ok: true }; }
-        if (spec.method === 'subscription') return { ok: true, base64: btoa(btoa('socks5://192.0.2.10:1080#Duplicate\\nsocks5://192.0.2.55:1080#New')) };
+        if (spec.method === 'subscription') return args[1]
+          ? { ok: true, tunnels: [core.parseUri('vless://11111111-1111-4111-8111-111111111111@192.0.2.22:443#Managed')] }
+          : { ok: true, base64: btoa(btoa('socks5://192.0.2.10:1080#Duplicate\\nsocks5://192.0.2.55:1080#New')) };
         return { ok: true };
       } };
       let systemLoads=0;
@@ -290,7 +303,7 @@ app.whenReady().then(async () => {
       page.serviceButton.click();await handlerWork;assert(!running && page.serviceButton.textContent==='Включить','Actual click stops service even when LuCI disables the button');
       page.serviceButton.click();await handlerWork;assert(running && serviceRequests.at(-1)==='start' && saves===1,'Separate start uses saved configuration');
       page.restartButton.click();await handlerWork;assert(running && serviceRequests.at(-1)==='restart' && saves===1,'Restart uses the saved configuration');
-      assert(page.liveRoute.textContent==='Сервер из работающего ядра' && page.liveDelay.textContent==='83 мс','Header displays actual selected route and delay: '+page.liveRoute.textContent+' / '+page.liveDelay.textContent);
+      assert(page.liveRoute.textContent==='Сервер из работающего ядра' && page.liveDelay.textContent.startsWith('83 мс'),'Header displays actual selected route and delay: '+page.liveRoute.textContent+' / '+page.liveDelay.textContent);
       await page.runDiagnostics();assert(diagnosticRequests.length===1 && page.diagnosticButton.disabled,'Background diagnostics starts');
       jobBusy=false;jobState='done';page.updateStatus(await rpc.declare({method:'status'})());await page.refreshDiagnostics();
       assert(page.diagnosticRows.querySelector('.is-ok .ob-check-ok').textContent.includes('✓') && page.diagnosticRows.querySelector('.is-fail .ob-check-fail').textContent.includes('✕'),'Diagnostic outcomes have colored cards and text indicators');
@@ -370,7 +383,7 @@ app.whenReady().then(async () => {
       page.updateStatus({running:false,version:'sing-box version 1.13.21',coreFlavor:'sing-box-tiny',wireguard:false});
       page.presetInputs.russia_inside.click();
       page.presetInputs.discord.checked=true; page.presetInputs.telegram.checked=true; page.presetInputs.google_ai.checked=true; page.updatePresets();
-      page.dnsEnabled.checked=true;page.dnsPoolMode.value='parallel';
+      page.dnsEnabled.checked=true;page.strictDns.checked=true;page.dnsPoolMode.value='parallel';
       page.dnsUpstreams.value='https://1.1.1.1/dns-query\\nhttps://1.0.0.1/dns-query';
       page.dnsBootstrapServers.value='1.1.1.1\\n8.8.8.8';page.updateDnsFields();page.markDirty();
       dnsPoolReady=false;page.updateStatus(await rpc.declare({method:'status'})());
@@ -383,6 +396,7 @@ app.whenReady().then(async () => {
       await page.save(false);
       assert(saves===beforePoolSaves+1 && applied.options.dnsPoolMode==='parallel','DNS group mode and servers saved');
       assert(applied.options.dnsUpstreams.length===2 && applied.config.dns.servers.find(s=>s.tag==='proxy-dns').server_port===1154,'DNS group has the proxy gateway');
+      assert(applied.options.strictDns && applied.options.bootstrapDoH.join(',')==='1.1.1.1,8.8.8.8','Strict DNS and ordered bootstrap are saved');
       assert(page.dnsPrepareButton.hidden,'Prepared DNS component no longer offers installation');
       page.updateStatus({...page.lastStatus,dnsPoolNative:true,dnsPoolReady:true});
       assert(page.dnsPrepareButton.hidden && page.dnsPrepareHint.textContent.includes('готов'),'DNS component readiness is shown independently of native pool support');
@@ -393,6 +407,58 @@ app.whenReady().then(async () => {
       page.removeCoreButton.click();await handlerWork;assert(removals===0 && modalNodes.length,'Core removal asks for confirmation');
       var confirm=modalNodes[1].querySelector('button:last-child');confirm.click();await handlerWork;assert(removals===1 && coreBusy,'Confirmed removal starts an asynchronous core operation');
       coreBusy=false;coreFlavor='';page.updateStatus(await rpc.declare({method:'status'})());assert(page.removeCoreButton.disabled,'Unmanaged or absent core cannot be deleted');
+      page.subscriptionEmpty.querySelector('button').click();
+      assert(page.importMode.value==='managed-subscription' && page.importDetails.open,'Subscription has a direct entry point');
+      page.importText.value='https://provider.example/private-subscription-token';
+      page.importDetails.querySelector('button').click(); await handlerWork;
+      assert(page.subscription.tunnelIds.length===1 && !page.subscriptionBody.hidden,'Managed import displays its source and ownership');
+      assert(page.subscriptionMode.value==='auto' && page.subscriptionInterval.value==='6','Legacy schedule defaults to six hours');
+      assert(!page.list.textContent.includes('null') && page.list.textContent.includes('Из подписки'),'Native LuCI renders server rows without null placeholders');
+      assert(!page.root.textContent.includes('private-subscription-token'),'The saved token is not displayed');
+      assert(page.subscriptionRefresh.disabled,'A draft must be saved before refreshing');
+      page.subscriptionInterval.value='3';
+      page.subscriptionInterval.dispatchEvent(new Event('input',{bubbles:true}));
+      page.subscriptionInterval.dispatchEvent(new Event('change',{bubbles:true}));
+      page.saveButton.click(); await handlerWork;
+      assert(applied.subscription.url==='https://provider.example/private-subscription-token' && applied.subscription.intervalHours===3 &&
+        !page.subscriptionRefresh.disabled,'Managed source and interval are saved with the profile');
+      page.subscriptionMode.value='manual';
+      page.subscriptionMode.dispatchEvent(new Event('change',{bubbles:true}));
+      assert(page.subscriptionIntervalField.hidden,'Manual updates hide the interval');
+      page.saveButton.click(); await handlerWork;
+      assert(applied.subscription.autoUpdate===false && applied.subscription.intervalHours===3,'Manual update mode keeps the chosen interval');
+      var requestsBeforeRefresh=serviceRequests.length;
+      page.subscriptionRefresh.click(); page.subscriptionRefresh.click();
+      await new Promise(resolve=>setTimeout(resolve,0));
+      assert(serviceRequests.length===requestsBeforeRefresh+1 && serviceRequests.at(-1)==='subscription-refresh',
+        'A real click starts exactly one refresh job in manual mode');
+      assert(page.subscriptionRefresh.disabled && page.subscriptionDetach.disabled &&
+        page.subscriptionStatus.textContent.includes('Проверяем подписку'),'Refresh and detach are blocked until the active job ends');
+      refreshPending=false;jobBusy=false;jobState='done';
+      await poller();
+      assert(!page.subscriptionRefresh.disabled && !page.subscriptionDetach.disabled,'Both buttons are enabled after completion');
+      rejectRefresh=true;
+      page.subscriptionRefresh.click();
+      await new Promise(resolve=>setTimeout(resolve,0));
+      assert(notifications.at(-1)==='Не удалось запустить обновление' && !page.subscriptionRefresh.disabled,
+        'A rejected refresh shows the error and can be retried');
+      rejectRefresh=false;
+      page.subscriptionDetach.click();
+      assert(!page.subscription && page.profile.tunnels.some(t=>t.name==='Managed'),'Detaching a subscription retains its connections');
+      page.cancelButton.click(); await handlerWork;
+      assert(page.subscription && !page.dirty,'Cancel restores the subscription');
+      page.subscriptionDetach.click();
+      page.saveButton.click(); await handlerWork;
+      assert(!applied.subscription && applied.profile.tunnels.some(t=>t.name==='Managed'),'Saving a detach keeps the imported profiles');
+      page.subscriptionEmpty.querySelector('button').click();
+      page.importText.value='https://provider.example/private-subscription-token';
+      page.importDetails.querySelector('button').click(); await handlerWork;
+      assert(page.profile.tunnels.filter(t=>t.name==='Managed').length===1,'Reattaching adopts the existing connection');
+      page.subscriptionMode.value='auto';
+      page.subscriptionMode.dispatchEvent(new Event('change',{bubbles:true}));
+      page.saveButton.click(); await handlerWork;
+      page.updateStatus({...page.lastStatus,subscriptionChecked:1796050000,subscriptionNext:1796060800});
+      assert(page.subscriptionTimes.textContent.includes('Следующая проверка'),'The card shows the actual next due time');
       return { domainTimings,domainEditor:true,coreVersions:true,coreRemoval:true,serviceRestart:true,diagnosticColors:true,nativeLoader, nativeDOM: !!nativeDOM, dnsSettings: true, dnsPool: true, interfaceDiscovery: true, serviceToggle: true, diagnostics: true, logs: true, routeLatency: true, selfUpdate: true, standaloneRPC: true, pollingRecovery: true, tabs: true, checkboxDefaults: true, presetCompatibility: true, serverSearch: true, selectAll: true, subscriptionImport: true, duplicates: true, routerConfig: true, validation: true, longNames: true, profileReadFailure: true, installerDefaults: true, protocolInstallation: true };
     })()`);
     console.log(`OPENWRT_UI_TEST ${JSON.stringify(result)}`);

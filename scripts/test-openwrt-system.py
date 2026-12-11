@@ -95,6 +95,266 @@ def prepare():
     print('PASS: real OpenWrt APK installation without optional socket, native socket import, payload, permissions and disabled defaults')
 
 
+def subscription_tests():
+    script = '/usr/libexec/obhod/subscription.uc'
+    random_uuid = LAB / 'proc/sys/kernel/random/uuid'
+    mock_random_uuid = not random_uuid.exists()
+    if mock_random_uuid:
+        random_uuid.parent.mkdir(parents=True, exist_ok=True)
+        random_uuid.write_text('55555555-5555-4555-8555-555555555555\n')
+    fixtures = [
+        'vless://11111111-1111-4111-8111-111111111111@192.0.2.1:443?security=tls#%D0%A1%D0%B5%D1%80%D0%B2%D0%B5%D1%80%201',
+        'vless://22222222-2222-4222-8222-222222222222@192.0.2.2:443?security=tls#Server%202',
+        'vless://33333333-3333-4333-8333-333333333333@192.0.2.3:443?security=tls&type=ws&path=%2Fservice#Server%203',
+    ]
+    saved = run(['node', '-e', """
+const {parseProxyUri} = require('./shared/profile');
+const {defaultRouterProfile, generateRouterConfig} = require('./openwrt/lib/config');
+const [first, second] = JSON.parse(process.argv[1]).map(x => parseProxyUri(x));
+const manual = parseProxyUri('socks5://192.0.2.4:1080#Manual');
+const profile = defaultRouterProfile();
+profile.tunnels = [manual, first, second];
+Object.assign(profile.routing, {activeTunnelId:first.id, failoverEnabled:true, failoverTunnelIds:[first.id, second.id]});
+profile.routing.localLists = [{id:'example',domains:['www.example.com']}];
+const options = {};
+console.log(JSON.stringify({version:1,profile,options,config:generateRouterConfig(profile,options),
+  subscription:{url:'https://provider.example/list',tunnelIds:[first.id, second.id]}}));
+""", json.dumps(fixtures)], cwd=ROOT, check=True).stdout
+    state = LAB / 'tmp/subscription-settings.json'
+    body = LAB / 'tmp/subscription-feed'
+    state.write_text(saved)
+    initial = json.loads(saved)
+    old_ids = initial['subscription']['tunnelIds']
+    body.write_bytes(base64.urlsafe_b64encode(('\r\n'.join([fixtures[1], fixtures[0], fixtures[1]])).encode()).rstrip(b'='))
+    args = (script, 'refresh', '/tmp/subscription-settings.json', '/tmp/subscription-feed')
+    original = json.loads(inside('/usr/bin/ucode', *args))
+    assert original == initial, 'A reordered, duplicate feed must not restart the tunnel'
+    rotated = fixtures[0].replace('11111111-1111-4111-8111-111111111111', '44444444-4444-4444-8444-444444444444')
+    body.write_text('\n'.join([fixtures[2], rotated]))
+    changed = json.loads(inside('/usr/bin/ucode', *args))
+    profiles = {t['id']: t for t in changed['profile']['tunnels']}
+    assert profiles[old_ids[0]]['uuid'].startswith('44444444')
+    assert profiles[old_ids[0]]['name'] == 'Сервер 1'
+    assert old_ids[1] not in profiles and initial['profile']['tunnels'][0] == changed['profile']['tunnels'][0]
+    assert changed['profile']['routing']['activeTunnelId'] == old_ids[0]
+    new_id = changed['subscription']['tunnelIds'][1]
+    assert changed['profile']['routing']['failoverTunnelIds'] == [old_ids[0], new_id]
+    outbounds = {o['tag']: o for o in changed['config']['outbounds']}
+    assert outbounds['proxy']['outbounds'] == ['tunnel-' + old_ids[0], 'tunnel-' + new_id]
+    assert outbounds['tunnel-' + new_id]['transport'] == {'type': 'ws', 'path': '/service'}
+    state.write_text(json.dumps(changed))
+    body.write_text(rotated)
+    single = json.loads(inside('/usr/bin/ucode', *args))
+    assert not single['profile']['routing']['failoverEnabled']
+    assert single['subscription']['pendingAutoGroup'] == 'all'
+    assert any(r.get('outbound') == 'tunnel-' + old_ids[0] for r in single['config']['route']['rules'])
+    assert all(s.get('detour') != 'proxy' for s in single['config']['dns']['servers'])
+    state.write_text(json.dumps(single))
+    assert json.loads(inside('/usr/bin/ucode', *args)) == single
+    body.write_text('\n'.join([rotated, fixtures[2]]))
+    restored = json.loads(inside('/usr/bin/ucode', *args))
+    assert restored['profile']['routing']['failoverEnabled']
+    assert 'pendingAutoGroup' not in restored['subscription']
+    assert any(r.get('outbound') == 'proxy' for r in restored['config']['route']['rules'])
+    assert {o['type'] for o in restored['config']['outbounds']} == {'direct', 'vless', 'urltest'}
+    state.write_text(json.dumps(changed))
+    for invalid in ['', 'not-a-subscription', rotated + '\nvmess://invalid']:
+        body.write_text(invalid)
+        result = run(['chroot', LAB, '/usr/bin/ucode', *args])
+        assert result.returncode != 0 and not result.stdout, 'Invalid feeds must never produce settings'
+        assert json.loads(state.read_text()) == changed
+    if mock_random_uuid:
+        random_uuid.unlink()
+    print('PASS: managed VLESS refresh preserves matching IDs, prunes stale routes and rejects invalid feeds')
+    subscription_schedule_tests(initial, fixtures)
+
+
+def subscription_schedule_tests(initial, fixtures):
+    base = '/usr/libexec/obhod'
+    rpc = '/usr/libexec/rpcd/obhod'
+    run_dir = LAB / 'var/run/obhod'
+    state = LAB / 'etc/obhod/settings.json'
+    clock = run_dir / 'subscription-next'
+    body = LAB / 'tmp/scheduled-feed'
+    fetches = LAB / 'tmp/scheduled-fetches'
+    starts = LAB / 'tmp/scheduled-starts'
+    uuid = LAB / 'proc/sys/kernel/random/uuid'
+    scripts = {
+        'bin/sleep': '''#!/bin/sh
+[ "$1" != 60 ] || set -- 1
+exec /bin/busybox sleep "$@"
+''',
+        'bin/ubus': CORE_WORKER_TRANSPORT.replace(
+            "if [ \"$1 $2 $3\" = 'call service set' ]; then",
+            """if [ "$1 $2 $3" = 'call service set' ]; then
+ if [ "$(jsonfilter -s "$4" -e '@.name')" = obhod-subscriptions ]; then
+  printf '%s\\n' "$4" > /tmp/subscription-service
+  echo '{}'
+  exit 0
+ fi"""),
+        'usr/bin/curl': '''#!/bin/sh
+echo fetch >> /tmp/scheduled-fetches
+while [ "$#" -gt 0 ]; do
+    [ "$1" != --output ] || { cp /tmp/scheduled-feed "$2"; exit $?; }
+    shift
+done
+exit 1
+''',
+        'usr/bin/sing-box': '#!/bin/sh\n[ "$1" = check ]\n',
+        'usr/libexec/obhod/control': '''#!/bin/sh
+[ "$1" = start ] || exit 1
+echo start >> /tmp/scheduled-starts
+if [ -f /tmp/subscription-reject-start ]; then
+    rm /tmp/subscription-reject-start
+    rm -f /var/run/obhod/ready
+    exit 1
+fi
+touch /var/run/obhod/ready
+'''
+    }
+    initial_uuid = '66666666-6666-4666-8666-666666666666'
+    next_uuid = '77777777-7777-4777-8777-777777777777'
+    def due():
+        clock.write_text('0\n')
+
+    def wait_for_refresh(expect):
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            if int(clock.read_text().strip() or 0) > 0 and not (LAB / 'var/lock/obhod-job.lock').exists():
+                break
+            time.sleep(.05)
+        else:
+            raise AssertionError('Scheduled job did not finish')
+        assert (run_dir / 'subscription-state').read_text().strip() == expect
+
+    def tick(expect):
+        due()
+        inside(base + '/subscription-refresh', 'tick')
+        wait_for_refresh(expect)
+
+    with tempfile.TemporaryDirectory(prefix='subscription-tools-', dir=LAB/'tmp') as saved_tools:
+        saved_tools = Path(saved_tools)
+        for index, (name, source) in enumerate(scripts.items()):
+            executable = LAB / name
+            if executable.exists() or executable.is_symlink():
+                executable.rename(saved_tools / str(index))
+            executable.write_text(source)
+            executable.chmod(0o755)
+        try:
+            uuid.parent.mkdir(parents=True, exist_ok=True)
+            uuid.write_text(initial_uuid + '\n')
+            inside('/etc/init.d/obhod-subscriptions', 'start')
+            registration = json.loads((LAB / 'tmp/subscription-service').read_text())
+            instance, = registration['instances'].values()
+            assert instance['command'] == [base + '/subscription-refresh', 'supervise']
+            result = json.loads(inside(rpc, 'call', 'apply', input=json.dumps({'settings': json.dumps(initial)})))
+            assert result['ok'] and result['subscriptionRevision'] == initial_uuid
+            assert int(clock.read_text()) - time.time() > 21580
+            inside(base + '/subscription-refresh', 'tick')
+            assert not fetches.exists(), 'A newly saved subscription is already up to date'
+
+            uuid.write_text(next_uuid + '\n')
+            body.write_text('\n'.join([fixtures[0], fixtures[2]]))
+            supervisor = subprocess.Popen(['chroot', LAB, base + '/subscription-refresh', 'supervise'])
+            try:
+                time.sleep(.3)
+                assert supervisor.poll() is None
+                assert not fetches.exists(), 'The supervisor honors a future deadline'
+                due()
+                wait_for_refresh('done')
+            finally:
+                supervisor.terminate()
+                supervisor.wait(timeout=5)
+            latest = json.loads(state.read_text())
+            assert latest['subscriptionRevision'] == next_uuid
+            assert latest['subscription']['tunnelIds'] == [initial['subscription']['tunnelIds'][0], next_uuid]
+            assert not starts.exists(), 'Scheduled refresh must leave a disabled tunnel stopped'
+
+            original = state.read_bytes()
+            tick('done')
+            assert state.read_bytes() == original
+            body.write_text('')
+            tick('error')
+            assert state.read_bytes() == original
+            assert 870 < int(clock.read_text()) - time.time() <= 900
+            count = len(fetches.read_text().splitlines())
+            inside(base + '/subscription-refresh', 'tick')
+            assert len(fetches.read_text().splitlines()) == count
+
+            uuid.write_text('88888888-8888-4888-8888-888888888888\n')
+            inside('/sbin/uci', 'set', 'obhod.main.enabled=1')
+            inside('/sbin/uci', 'commit', 'obhod')
+            (run_dir / 'ready').touch()
+            runtime_config = json.dumps(latest['config'])
+            (run_dir / 'config.json').write_text(runtime_config)
+            body.write_text(fixtures[1])
+            tick('done')
+            assert state.read_bytes() != original and (run_dir / 'ready').exists()
+            assert not starts.exists(), 'An active connection must survive a changed feed without a restart'
+            assert (run_dir / 'config.json').read_text() == runtime_config
+            assert (run_dir / 'subscription-pending').exists()
+            assert json.loads(state.read_text())['profile']['routing']['failoverEnabled'] is False
+            assert json.loads((run_dir / 'active-route.json').read_text())['profile']['routing']['failoverEnabled'] is True
+
+            proxies = LAB / 'tmp/subscription-proxies'
+            tag = 'tunnel-' + latest['profile']['routing']['activeTunnelId']
+            history_time = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+            proxies.write_text(json.dumps({'proxies': {'proxy': {'now': tag}, tag: {'history': [{'time': history_time, 'delay': 212}]}}}))
+            (LAB / 'tmp/subscription-delay').write_text('{}')
+            assert inside('/usr/bin/ucode', base + '/inspect.uc', 'tag', '/tmp/subscription-proxies', 'diagnose') == ''
+            telemetry = json.loads(inside('/usr/bin/ucode', base + '/inspect.uc', 'result',
+                                         '/tmp/subscription-proxies', '/tmp/subscription-delay', 'diagnose'))
+            route = telemetry['route']
+            assert route['passiveGroup'] and route['delay'] == 212 and route['diagnosedAt'] is None
+
+            (run_dir / 'telemetry.json').write_text(json.dumps({'route': {
+                'name': 'Работающий сервер', 'delay': 212, 'checkedAt': 1000, 'receivedAt': 1001,
+                'maxAge': 300, 'failedAt': None, 'historyUnavailable': False
+            }}))
+            status = json.loads(inside(rpc, 'call', 'status', input='{}'))
+            assert status['routeName'] == 'Работающий сервер' and status['routeDelay'] == '212'
+            assert status['routeKnown'] and status['routeOk'] and status['subscriptionPending']
+
+            (run_dir / 'ready').unlink()
+            body.write_text(fixtures[0])
+            tick('done')
+            assert not (run_dir / 'ready').exists() and not starts.exists()
+            assert json.loads(state.read_text())['profile']['tunnels'][-1]['server'] == '192.0.2.1'
+            (run_dir / 'ready').touch()
+
+            profile = json.loads(state.read_text())
+            profile['subscription'].update(autoUpdate=False, intervalHours=3)
+            assert json.loads(inside(rpc, 'call', 'apply', input=json.dumps({'settings': json.dumps(profile)})))['ok']
+            assert not clock.exists()
+            count = len(fetches.read_text().splitlines())
+            due()
+            inside(base + '/subscription-refresh', 'tick')
+            assert len(fetches.read_text().splitlines()) == count
+            inside(base + '/subscription-refresh', '/tmp')
+            assert len(fetches.read_text().splitlines()) == count + 1 and not clock.exists()
+            assert (run_dir / 'subscription-checked').is_file()
+            profile = json.loads(state.read_text())
+            profile['subscription']['autoUpdate'] = True
+            assert json.loads(inside(rpc, 'call', 'apply', input=json.dumps({'settings': json.dumps(profile)})))['ok']
+            assert 10780 < int(clock.read_text()) - time.time() <= 10800
+            assert not starts.exists(), 'Changing the schedule alone must not restart the tunnel'
+            profile = json.loads(state.read_text())
+            profile['subscription']['intervalHours'] = 0
+            assert not json.loads(inside(rpc, 'call', 'apply', input=json.dumps({'settings': json.dumps(profile)})))['ok']
+        finally:
+            inside('/sbin/uci', 'set', 'obhod.main.enabled=0')
+            inside('/sbin/uci', 'commit', 'obhod')
+            for path in [state, uuid, run_dir/'ready', clock, run_dir/'subscription-message',
+                         run_dir/'subscription-state', run_dir/'subscription-checked', run_dir/'job-action', run_dir/'job-message', run_dir/'job-state',
+                         run_dir/'active-route.json', run_dir/'subscription-pending', run_dir/'telemetry.json', run_dir/'config.json']:
+                path.unlink(missing_ok=True)
+            for index, name in enumerate(scripts):
+                (LAB / name).unlink()
+                if (saved_tools / str(index)).exists() or (saved_tools / str(index)).is_symlink():
+                    (saved_tools / str(index)).rename(LAB / name)
+    print('PASS: scheduled refresh saves new servers without restarting, keeps the running route observable and retries failures')
+
+
 def kernel_route_tests():
     """Use real ucode to upgrade old saved configs without changing their rules."""
     script = '/usr/libexec/obhod/kernel-route.uc'
@@ -231,7 +491,7 @@ def schema_tests():
 
 
 def socket_component_tests():
-    """First start after an offline upgrade prepares only the needed component."""
+    """Offline upgrade remains possible; startup needs the local DNS component."""
     paths = ['usr/bin/sing-box', 'bin/ubus', 'usr/libexec/obhod/dns-pool-install',
              'etc/obhod/settings.json', 'var/run/obhod/controller-secret']
     saved = {name: ((LAB/name).read_bytes(), (LAB/name).stat().st_mode & 0o777)
@@ -240,13 +500,12 @@ def socket_component_tests():
     backup = module.with_name('socket.so.fixture')
     module.rename(backup)
     calls = LAB/'tmp/socket-install-calls'
-    reject = LAB/'tmp/socket-install-reject'
     try:
         for name, body in [
             ('usr/bin/sing-box', '[ "$1" != version ] || echo "sing-box version 1.12.22"\nexit 0'),
             ('bin/ubus', "echo '{}'"),
             ('usr/libexec/obhod/dns-pool-install',
-             'echo install >> /tmp/socket-install-calls\n[ ! -f /tmp/socket-install-reject ] || exit 1\n'
+             'echo install >> /tmp/socket-install-calls\n'
              'cp /usr/lib/ucode/socket.so.fixture /usr/lib/ucode/socket.so')]:
             target = LAB/name
             target.unlink(missing_ok=True)
@@ -256,30 +515,27 @@ def socket_component_tests():
                     'config': json.loads((ROOT/'.tmp/openwrt-fakeip-config.json').read_text())}
         state = LAB/'etc/obhod/settings.json'
         state.write_text(json.dumps(settings))
-        inside('/usr/libexec/obhod/control', 'prepare')
-        assert not calls.exists() and not module.exists()
-        settings['profile']['routing']['dnsResolverEnabled'] = True
-        state.write_text(json.dumps(settings)); previous = state.read_bytes()
-        reject.touch()
-        result = run(['chroot', LAB, '/usr/libexec/obhod/control', 'prepare'])
-        assert result.returncode != 0 and not module.exists()
-        assert 'компонент DNS' in (LAB/'var/run/obhod/error').read_text()
+        previous = state.read_bytes()
+        for _ in range(2):
+            result = run(['chroot', LAB, '/usr/libexec/obhod/control', 'prepare'])
+            assert result.returncode != 0 and not calls.exists() and not module.exists()
+            assert 'ucode-mod-socket' in (LAB/'var/run/obhod/error').read_text()
         assert not (LAB/'var/run/obhod/ready').exists() and state.read_bytes() == previous
-        reject.unlink()
+        inside('/usr/libexec/obhod/dns-pool-install')
         inside('/usr/libexec/obhod/control', 'prepare')
-        assert module.exists() and calls.read_text().splitlines() == ['install', 'install']
+        assert module.exists() and calls.read_text().splitlines() == ['install']
         inside('/usr/libexec/obhod/control', 'prepare')
-        assert calls.read_text().splitlines() == ['install', 'install'] and state.read_bytes() == previous
+        assert calls.read_text().splitlines() == ['install'] and state.read_bytes() == previous
     finally:
         module.unlink(missing_ok=True); backup.rename(module)
         for name, data in saved.items():
             target = LAB/name; target.unlink(missing_ok=True)
             if data is not None:
                 target.write_bytes(data[0]); target.chmod(data[1])
-        calls.unlink(missing_ok=True); reject.unlink(missing_ok=True)
+        calls.unlink(missing_ok=True)
         for name in ['direct', 'proxy', 'bootstrap', 'filter']:
             (LAB/f'var/run/obhod/dns-pool-{name}.json').unlink(missing_ok=True)
-    print('PASS: lazy DNS component preparation, disabled-DNS skip, failed-install closed startup, retry and idempotent reuse')
+    print('PASS: missing DNS component fails closed, explicit preparation and idempotent reuse')
 
 
 def rpc_tests():
@@ -362,26 +618,26 @@ def rpc_tests():
     (LAB / 'tmp/subscription-fixture').write_bytes(content)
     result = call('subscription', {'url': 'https://provider.example/subscription'})
     assert result['ok'] and base64.b64decode(result['base64']) == content, { 'response': result if not result.get('ok') else None, 'decoded_bytes': len(base64.b64decode(result.get('base64', ''))), 'expected_bytes': len(content) }
-    # Exercise the stock lightweight client against a local HTTP server as well.
+    (LAB / 'tmp/subscription-fixture').write_text(
+        'vless://11111111-1111-4111-8111-111111111111@192.0.2.1:443?security=tls#Managed')
+    result = call('subscription', {'url': 'https://provider.example/list', 'managed': True})
+    assert result['ok'] and result['tunnels'][0]['name'] == 'Managed'
+    assert not call('subscription', {'url': 'http://provider.example/list', 'managed': True})['ok']
+    settings = LAB / 'etc/obhod/settings.json'
+    saved = json.loads(settings.read_text())
+    settings.write_text(json.dumps({**saved, 'subscriptionRevision': 'new-revision'}))
+    result = call('apply', {'settings': json.dumps(saved), 'start': False})
+    assert not result['ok'] and 'Подписка обновилась' in result['error']
+    assert json.loads(settings.read_text())['subscriptionRevision'] == 'new-revision'
+    settings.write_text(json.dumps(saved))
+    # A system HTTP client cannot silently take over DNS when curl is missing.
     curl.rename(LAB / 'tmp/rpc-test-curl')
-    import http.server, threading
-    class SubscriptionHandler(http.server.BaseHTTPRequestHandler):
-        def do_GET(self):
-            body = content if self.path == '/subscription' else b'x' * 180000
-            self.send_response(200); self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body)
-        def log_message(self, *args): pass
-    server = http.server.HTTPServer(('127.0.0.1', 0), SubscriptionHandler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
     try:
-        result = call('subscription', {'url': f'http://127.0.0.1:{server.server_port}/subscription'})
-        if not result['ok']:
-            debug = run(['chroot', LAB, '/bin/uclient-fetch', '-T', '3', '-U', 'v2rayN/Obhod', '-O', '/tmp/http-debug', f'http://127.0.0.1:{server.server_port}/subscription'])
-            raise AssertionError((result, debug.stdout, debug.stderr))
-        assert base64.b64decode(result['base64']) == content
-        assert not call('subscription', {'url': f'http://127.0.0.1:{server.server_port}/oversized'})['ok']
+        assert not call('subscription', {'url': 'https://provider.example/subscription'})['ok']
     finally:
-        server.shutdown(); server.server_close(); thread.join()
         (LAB / 'tmp/rpc-test-curl').rename(curl)
+    (LAB / 'tmp/subscription-fixture').write_bytes(b'x' * 180000)
+    assert not call('subscription', {'url': 'https://provider.example/oversized'})['ok']
     print('PASS: RPC save/start/stop, rejected configs, failed-start rollback and private settings')
 
 
@@ -389,6 +645,7 @@ def observability_tests():
     import http.server, threading
     state=LAB/'etc/obhod/settings.json'; previous=state.read_bytes()
     settings={'version':1,'profile':{'version':6,'routing':{'activeTunnelId':'aaa','failoverEnabled':True,'enableDiagnostics':False},'tunnels':[{'id':'aaa','name':'First'},{'id':'bbb','name':'Selected'}]},'options':{'interfaces':['br-lan']},'config':{'outbounds':[{'type':'direct','tag':'direct'}],'route':{'rules':[{'action':'sniff'}]}}}
+    settings['config'].update(dns={'servers': [{'type': 'fakeip', 'tag': 'fake-dns', 'inet4_range': '198.18.0.0/15'}], 'rules': []}, inbounds=[])
     state.write_text(json.dumps(settings))
     secret='11111111-2222-4333-8444-555555555555'
     (LAB/'var/run/obhod/controller-secret').write_text(secret)
@@ -410,10 +667,13 @@ def observability_tests():
     (LAB/'tmp/network-fixture').write_text(json.dumps({'interface':[{'interface':'lan','l3_device':'br-lan','ipv4-address':[{'address':'192.0.2.1'}]}]}))
     devices=json.loads(inside('/usr/bin/ucode','/usr/libexec/obhod/inspect.uc','interfaces','/tmp/network-fixture'))['devices']
     assert {item['name'] for item in devices}=={'br-lan','br-guest'} and any('192.0.2.1' in item['label'] for item in devices)
+    requests = []
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
             assert self.headers.get('Authorization')=='Bearer '+secret
-            value={'proxies':{'proxy':{'now':'tunnel-bbb'},'tunnel-bbb':{'history':[{'time':'2026-01-01T00:00:00Z','delay':83}]}}} if self.path=='/proxies' else {'delay':83}
+            requests.append(self.path)
+            stamp = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+            value={'proxies':{'proxy':{'now':'tunnel-bbb'},'tunnel-bbb':{'history':[{'time':stamp,'delay':83}]}}} if self.path=='/proxies' else {'delay':83}
             body=json.dumps(value).encode();self.send_response(200);self.send_header('Content-Length',str(len(body)));self.end_headers();self.wfile.write(body)
         def log_message(self,*args):pass
     server=http.server.HTTPServer(('127.0.0.1',2081),Handler)
@@ -421,8 +681,8 @@ def observability_tests():
     try:
         (LAB/'var/run/obhod/ready').touch()
         inside('/usr/libexec/obhod/monitor','once')
-        metrics=json.loads((LAB/'var/run/obhod/telemetry.json').read_text())
-        assert metrics['name']=='Selected' and metrics['delay']==83 and metrics['ok']
+        metrics=json.loads((LAB/'var/run/obhod/telemetry.json').read_text())['route']
+        assert metrics['name']=='Selected' and metrics['delay']==83 and metrics['checkedAt'] > 0
         # procd transport is stubbed, while worker execution, parsing and locks are real.
         ubus=LAB/'bin/ubus'; shutil.copyfile(ubus,LAB/'tmp/real-ubus');ubus.unlink()
         ubus.write_text('''#!/bin/sh
@@ -445,6 +705,7 @@ echo '{}'
         while (LAB/'var/lock/obhod-job.lock').exists() and time.monotonic()<deadline:time.sleep(.05)
         result=call('diagnostics')
         assert len(result['checks'])==7 and all(item['ok'] for item in result['checks']), result
+        assert requests == ['/proxies', '/proxies'], 'Diagnostics may read group history but must not influence URLTest'
         assert len(call('logs')['text'].encode())<=32768
         assert call('clearLogs')['ok'] and call('logs')['text']==''
         # Both saved-state start and stop use short RPC calls.
@@ -598,9 +859,10 @@ def installer_tests():
     (LAB / 'tmp/free-flash').write_text('61000'); (LAB / 'tmp/free-tmp').write_text('59000')
     output = inside('/bin/sh', '/tmp/installer/install.sh', '--yes')
     assert 'sing-box-tiny' in output and 'apk add sing-box-tiny ' in calls_file.read_text()
-    assert any(line.startswith('apk add ') and ' ucode-mod-socket ' in line
+    assert any(line.startswith('apk add ') and {'curl', 'ucode-mod-socket'}.issubset(line.split())
                for line in calls_file.read_text().splitlines())
-    assert ' curl ' not in calls_file.read_text()
+    assert any(line.startswith('apk query --recursive ') and 'curl' in line.split()
+               for line in calls_file.read_text().splitlines())
     assert json.loads((LAB / 'etc/obhod/defaults.json').read_text())['presetIds'] == ['discord','telegram','google_ai']
     (LAB / 'etc/obhod/defaults.json').unlink()
     calls_file.write_text('')
@@ -688,7 +950,9 @@ def installer_tests():
     inside('/bin/sh', '/tmp/installer/install.sh', '--yes')
     calls = (LAB / 'tmp/installer-calls').read_text()
     assert 'opkg update' in calls and f'opkg install ./obhod_{VERSION}-1_all.ipk ./luci-app-obhod_{VERSION}-1_all.ipk' in calls
-    assert any(line.startswith('opkg install ') and ' ucode-mod-socket ' in line
+    assert any(line.startswith('opkg install ') and {'curl', 'ucode-mod-socket'}.issubset(line.split())
+               for line in calls.splitlines())
+    assert any(line.startswith('opkg --noaction install ') and 'curl' in line.split()
                for line in calls.splitlines())
     shutil.copyfile(PACKAGES / f'obhod-openwrt-{VERSION}.tar.gz', LAB / 'tmp/online-bundle.tar.gz')
     script = (PACKAGES / 'install-online.sh').read_text().replace("BUNDLE_API_URL=''", "BUNDLE_API_URL='https://api.github.com/repos/example/releases/assets/1'")
@@ -841,6 +1105,12 @@ def apk_switch_tests():
 def update_tests():
     # Execute the updater shipped in the previous release, as on a router.
     shutil.copyfile(APK, LAB/'usr/bin/apk'); (LAB/'usr/bin/apk').chmod(0o755)
+    (LAB/'proc').mkdir(exist_ok=True)
+    (LAB/'proc/meminfo').write_text('MemTotal: 262144 kB\nMemAvailable: 196608 kB\n')
+    df = LAB/'bin/df'
+    df.unlink(missing_ok=True)
+    df.write_text('#!/bin/sh\nprintf "Filesystem 1024-blocks Used Available Capacity Mounted\\nroot 1048576 0 1048576 0%% /\\n"\n')
+    df.chmod(0o755)
     # Earlier installer-planning fixtures intentionally emptied world. Restore
     # its application pins before removing the optional component, so APK does
     # not garbage-collect the real installed application and virtual base deps.
@@ -869,13 +1139,15 @@ echo '{}'
 '''); ubus.chmod(0o755)
     downloader = LAB/'bin/uclient-fetch'; downloader.unlink(missing_ok=True)
     downloader.write_text('''#!/bin/sh
-while [ "$#" -gt 0 ]; do case "$1" in -O) output=$2;shift;; https://*) url=$1;; esac;shift;done
+while [ "$#" -gt 0 ]; do case "$1" in -O|--output) output=$2;shift;; --doh-url) shift;; https://*) url=$1;; esac;shift;done
 case "$url" in
  https://raw.githubusercontent.com/Ktoto59/obhod-releases/main/openwrt/release.json) cp /tmp/update-metadata "$output";;
  https://api.github.com/repos/Ktoto59/obhod-releases/releases/assets/1) cp /tmp/update-bundle "$output";;
  *) exit 1;;
 esac
 '''); downloader.chmod(0o755)
+    shutil.copyfile(downloader, LAB/'usr/bin/curl')
+    (LAB/'usr/bin/curl').chmod(0o755)
     state = LAB/'etc/obhod/settings.json'; state.write_text('{"saved":"profile","version":1,"profile":{"version":6,"tunnels":[]}}')
     previous = state.read_bytes()
     (LAB/'var/run/obhod/ready').unlink(missing_ok=True)
@@ -924,6 +1196,14 @@ esac
     deadline=time.monotonic()+3
     while not (LAB/'tmp/update-rpcd').exists() and time.monotonic()<deadline:time.sleep(0.05)
     assert (LAB/'tmp/update-rpcd').read_text().splitlines()==['reload']
+    curl = LAB/'usr/bin/curl'
+    saved_curl = curl.rename(LAB/'tmp/update-curl')
+    try:
+        result,message=job('check')
+        assert result=='error' and 'пакет curl' in message, (result,message)
+        assert state.read_bytes()==previous
+    finally:
+        saved_curl.rename(curl)
     result,message=job('check'); assert result=='current', (result,message)
     configs={name:(LAB/name).read_bytes() for name in ['etc/config/obhod','etc/config/dhcp']}
     for version in [PREVIOUS_VERSION,VERSION]:
@@ -1074,6 +1354,7 @@ if __name__ == '__main__':
     with tempfile.TemporaryDirectory(prefix='obhod-openwrt-lab-', dir='/tmp') as temporary:
         LAB = Path(temporary)
         prepare()
+        subscription_tests()
         kernel_route_tests()
         dns_tests()
         schema_tests()
