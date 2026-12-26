@@ -9,6 +9,7 @@
   <link rel="stylesheet" href="preset-rules.css">
   <link rel="stylesheet" href="home.css">
   <link rel="stylesheet" href="settings-layout.css">
+  <link rel="stylesheet" href="desktop.css">
 </head>
 <body>
   <div class="app-shell home-active">
@@ -24,39 +25,36 @@
 
     <main>
       <section class="view active" id="view-home">
-        <header><div><p class="eyebrow">СЕРВИС</p><h1>Главная</h1><p>Выбранные сайты и приложения — через подключение, остальной трафик — напрямую</p></div><button id="openQuickHelp" class="secondary">Как настроить</button></header>
         <section id="updateBanner" class="update-banner" hidden aria-live="polite">
           <span class="update-banner-icon" aria-hidden="true">↑</span>
           <div class="update-banner-copy"><b>Доступно обновление <span id="updateBannerVersion"></span></b><small>Посмотрите изменения и запустите загрузку, когда будет удобно.</small></div>
           <button id="openUpdate" type="button" class="primary">Обновить</button>
           <button id="dismissUpdate" type="button" class="update-banner-close" aria-label="Скрыть уведомление">×</button>
         </section>
-        <section class="connection-hero">
-          <div id="tunnelVisual" class="tunnel-visual">
-            <i class="route-ring ring-outer"></i><i class="route-ring ring-inner"></i>
-            <i class="route-packet packet-one"></i><i class="route-packet packet-two"></i>
-            <button id="powerButton" class="power-orb" aria-label="Включить Обход" aria-pressed="false"><span>⏻</span><b>ПУСК</b></button>
+        <section class="landscape" id="tunnelVisual">
+          <div class="intro" id="welcome">
+            <h1>Добавьте подключение</h1>
+            <p>Вставьте ссылку на сервер или подписку V2Ray.<br>Обход определит формат и предложит, как её добавить.</p>
+            <form id="startLink"><input aria-label="Ссылка на сервер или подписку" type="password" required autocomplete="off" placeholder="Вставьте ссылку от провайдера" id="startUrl"><button class="primary">Далее →</button></form>
+            <div class="other-methods"><button id="startFile">Из файла .conf</button><span></span><button id="startManual">Настроить вручную</button></div>
           </div>
-          <div class="connection-copy"><p class="eyebrow">ОБХОД</p><h2 id="serviceTitle">Маршрутизация выключена</h2><p id="serviceText">Настройте подключение и правила, затем включите сервис.</p></div>
+          <div class="intro" id="dashboard">
+            <div class="signal"><i></i><span id="homeRouteStatus"></span></div>
+            <h1 id="serviceTitle"></h1><p id="serviceText"></p>
+            <button id="powerButton" class="primary" aria-pressed="false"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 2v10M6 5a9 9 0 1 0 12 0"/></svg><b>Подключиться</b></button>
+          </div>
         </section>
-        <div class="connection-overview">
-          <article class="active-route-card">
-            <span class="route-card-icon" aria-hidden="true">↗</span>
-            <div class="route-card-copy"><span>Активный маршрут</span><b id="homeTunnel">Не выбрано</b><small id="homeProtocol">Подключение не настроено</small><small id="homePublicIp" title="Проверяется через api.ipify.org и кэшируется на 10 минут">Внешний IP системы: —</small></div>
-            <span id="homeRouteStatus" class="route-status">Выключен</span>
-          </article>
-          <div class="connection-metrics">
-            <article id="homeHealthCard"><span>Соединение</span><b id="homeLatency">Не проверено</b><small id="homeLatencyDetail">Запустите маршрутизацию</small></article>
-            <article><span>Режим работы</span><b id="homeMode">TUN</b><small id="homeUptime">не запущен</small></article>
-            <article id="homeRulesCard"><span>Охват правил</span><b id="homeRules">0 источников</b><small id="homeRuleDetail">источники ещё не загружены</small></article>
-          </div>
+        <section id="homeIssue" hidden role="alert"><span></span><button class="secondary" id="tryAnother">Выбрать сервер</button></section>
+        <div class="shortcuts">
+          <button id="chooseRoute" class="shortcut"><span class="tile-icon" data-symbol="servers"></span><span><small id="serverCaption">Сервер</small><b id="homeTunnel"></b><em id="homeProtocol"></em></span><span class="arrow">›</span></button>
+          <button id="chooseRules" class="shortcut"><span class="tile-icon" data-symbol="rules"></span><span><small>Правила · <span id="homeRules"></span></small><b>Сайты и приложения</b><em id="homeRuleDetail"></em></span><span class="arrow">›</span></button>
         </div>
-        <section class="home-next-actions" aria-label="Управление маршрутом">
-          <div class="home-auto-copy"><b id="homeAutoTitle">Автовыбор выключен</b><p id="homeAutoDetail"></p></div>
-          <button id="homeAutoSettings" class="secondary">Настроить автовыбор</button>
-          <button id="homeConnections" class="secondary">Подключения</button>
-          <button id="homeAddSite" class="secondary">Добавить сайт</button>
+        <section class="readings">
+          <div id="homeHealthCard"><small>Задержка</small><b id="homeLatency"></b><span id="homeLatencyDetail"></span></div>
+          <div><small>Режим работы</small><b id="homeMode"></b><span id="homeUptime"></span></div>
+          <div id="homeRulesCard"><small>Внешний IP системы</small><b id="homePublicIp"></b><span>Проверка через api.ipify.org</span></div>
         </section>
+        <button id="startHelp">Где взять ссылку и как работает Обход? <span>↗</span></button>
       </section>
 
       <section class="view" id="view-diagnostics">
@@ -75,28 +73,41 @@
           <button class="settings-tab" data-settings-pane="app"><span class="settings-tab-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 3v2M12 19v2M3 12h2M19 12h2M5.6 5.6 7 7M17 17l1.4 1.4M18.4 5.6 17 7M7 17l-1.4 1.4"/></svg></span>Приложение</button>
         </div>
         <div class="settings-pane active" id="settings-tunnels">
-        <header><div><p class="eyebrow">ПОДКЛЮЧЕНИЯ</p><h1>Туннели</h1><p>Ключи хранятся в защищённом хранилище Windows</p></div><div class="header-actions"><input id="tunnelFile" type="file" accept=".conf,text/plain" hidden><button id="importProxy" class="secondary">Вставить ссылку</button><button id="importTunnel" class="secondary">Импорт .conf</button><button id="newTunnel" class="primary">+ Новое подключение</button></div></header>
+        <header><div><h1>Подключения</h1><p>Добавьте сервер или подписку V2Ray</p></div><div class="header-actions"><input id="tunnelFile" type="file" accept=".conf,text/plain" hidden><button id="newTunnel" class="secondary">Вручную</button><button id="importTunnel" class="secondary">Файл .conf</button><button id="importProxy" class="primary">+ Вставить ссылку</button></div></header>
         <div class="tunnel-layout">
           <section class="panel tunnel-list">
-            <div class="panel-title"><h2>Подключения</h2><span id="tunnelCount" class="counter">0</span></div>
-            <section class="subscription-panel" aria-labelledby="subscriptionTitle">
-              <div class="panel-title"><h3 id="subscriptionTitle">Подписка V2Ray</h3></div>
-              <button id="openSubscription" class="secondary">Подключить подписку</button>
+            <div class="panel-title server-toolbar"><h2>Серверы <span id="tunnelCount" class="counter">0</span></h2>
+              <select id="countryFilter" aria-label="Фильтр по стране" hidden></select>
+              <input type="search" id="serverFilter" placeholder="Поиск по имени, адресу или протоколу" aria-label="Поиск серверов">
+            </div>
+            <div id="failoverTunnels"><div id="tunnelCards">
+            <details id="managedServers" class="server-source" open hidden>
+              <summary class="source-heading"><b>Из подписки</b><span class="source-count"></span><span id="providerName"></span></summary>
+              <details class="subscription-panel" hidden>
+              <summary id="subscriptionTitle">Подписка V2Ray</summary>
               <div id="subscriptionSettings" hidden>
                 <p id="subscriptionHost"></p>
                 <label>Период обновления<select id="subscriptionInterval"><option value="0">Только вручную</option><option value="1">Каждый час</option><option value="3">Каждые 3 часа</option><option value="6">Каждые 6 часов</option><option value="12">Каждые 12 часов</option><option value="24">Раз в сутки</option></select></label>
                 <p id="subscriptionStatus" class="field-help" role="status"></p>
                 <div class="subscription-actions"><button id="refreshSubscription" class="secondary">Обновить сейчас</button><button id="detachSubscription" class="secondary" title="Серверы останутся в списке">Отвязать</button></div>
               </div>
-            </section>
-            <div id="tunnelCards" class="cards"></div>
-            <div id="tunnelEmpty" class="empty"><b>Нет туннелей</b><p>Создайте профиль вручную, импортируйте WireGuard/AmneziaWG .conf или ссылку подключения</p></div>
+            </details>
+              <div class="server-items"></div>
+            </details>
+            <details id="personalServers" class="server-source" open hidden>
+              <summary class="source-heading"><b>Мои серверы</b><span class="source-count"></span><span>Добавлены отдельно</span></summary>
+              <div class="server-items"></div>
+            </details>
+            </div></div>
+            <p id="noMatches" hidden>Серверов с таким именем, адресом или протоколом нет.</p>
+            <div id="tunnelEmpty" class="empty"><b>Получили ссылку от провайдера?</b><p>Нажмите «Вставить ссылку». Обход распознает отдельный сервер или подписку со списком серверов.</p><p>Для WireGuard и AmneziaWG выберите «Файл .conf».</p></div>
           </section>
-          <section class="panel tunnel-editor" id="tunnelEditor">
+          <dialog id="editorSheet" aria-labelledby="tunnelEditorTitle"><button id="closeEditor" aria-label="Закрыть редактор">×</button><section class="panel tunnel-editor" id="tunnelEditor">
             <div class="panel-title tunnel-editor-heading">
               <div><p id="tunnelEditorEyebrow" class="eyebrow">СОЗДАНИЕ</p><h2 id="tunnelEditorTitle">Новое подключение</h2><p id="tunnelEditorHint">Создаётся отдельный профиль — существующие подключения не изменятся.</p></div>
               <span id="tunnelEditorMode" class="editor-mode-badge">НОВЫЙ</span>
             </div>
+            <div id="serverActions"><button id="useServer" class="primary">Сделать основным</button></div>
             <div id="tunnelEditorFields" class="form-grid">
               <label class="wide">Протокол<select id="tunnelType"><option value="wireguard">WireGuard</option><option value="awg">AmneziaWG</option><option value="socks5">SOCKS5-прокси</option><option value="http">HTTP-прокси</option><option value="vless">VLESS / Reality</option><option value="shadowsocks">Shadowsocks</option><option value="trojan">Trojan</option><option value="hysteria2">Hysteria2</option><option value="tuic">TUIC</option><option value="anytls">AnyTLS</option></select></label>
               <label class="wide">Название<input id="tunnelName" placeholder="Например, Нидерланды"></label>
@@ -145,14 +156,19 @@
             </div>
             <div id="tunnelTestResult" class="test-result" role="status" hidden></div>
             <div class="form-actions tunnel-actions"><button id="deleteTunnel" class="danger" hidden>Удалить</button><span></span><button id="testTunnel" class="secondary">Проверить</button><button id="cancelTunnel" class="secondary">Отмена</button><button id="saveTunnel" class="primary">Сохранить</button></div>
-          </section>
+          </section></dialog>
         </div>
         </div>
 
         <div class="settings-pane" id="settings-routing">
         <header><div><p class="eyebrow">ПРАВИЛА</p><h1>Маршрутизация</h1><p>Что направлять через выбранное подключение</p></div></header>
         <section class="panel routing-general"><div class="panel-title"><div><p class="eyebrow">ОСНОВНОЕ</p><h2>Секция маршрутизации</h2></div></div><div class="form-grid routing-grid"><label>Основное подключение<select id="activeTunnel"></select></label><label>Режим перехвата<select id="trafficMode"><option value="tun">TUN — все приложения (рекомендуется)</option><option value="system-proxy">Системный прокси Windows</option><option value="local-proxy">Только локальный прокси</option></select><small class="field-help" id="trafficModeHelp">Перехватывает TCP, UDP и DNS. Требуются права администратора.</small></label></div></section>
-        <section class="panel application-rules-panel"><div class="panel-title"><div><p class="eyebrow">ПРИЛОЖЕНИЯ</p><h2>Маршрутизация по приложениям</h2><p>Выберите программы и укажите, как направлять весь их TCP-, UDP- и DNS-трафик</p></div><div class="application-rule-heading"><span id="applicationRuleCount" class="counter">0</span><button id="addApplicationRule" type="button" class="secondary">+ Добавить приложения</button></div></div><div id="applicationModeNotice" class="application-mode-notice" hidden>Правила приложений применяются только в режиме TUN.</div><div id="applicationRuleCards" class="application-rule-list"></div><div id="applicationRuleEmpty" class="application-rule-empty"><span class="application-empty-icon" aria-hidden="true">⌘</span><div><b>Для отдельных программ правил пока нет</b><p>Например, браузер можно направить через туннель, а игру — напрямую. Выбирать можно из установленных и запущенных приложений или по файлу.</p><span class="application-route-example"><i>Приложение</i><strong>→</strong><i>Туннель или напрямую</i></span></div></div></section>
+        <div class="rule-tabs" role="group" aria-label="Виды правил">
+          <button data-rules="routing-presets" aria-pressed="true">Готовые наборы</button>
+          <button data-rules="site-lists" aria-pressed="false">Свои сайты</button>
+          <button data-rules="application-rules-panel" aria-pressed="false">Приложения</button>
+        </div>
+        <section class="panel application-rules-panel" hidden><div class="panel-title"><div><p class="eyebrow">ПРИЛОЖЕНИЯ</p><h2>Маршрутизация по приложениям</h2><p>Выберите программы и укажите, как направлять весь их TCP-, UDP- и DNS-трафик</p></div><div class="application-rule-heading"><span id="applicationRuleCount" class="counter">0</span><button id="addApplicationRule" type="button" class="secondary">+ Добавить приложения</button></div></div><div id="applicationModeNotice" class="application-mode-notice" hidden>Правила приложений применяются только в режиме TUN.</div><div id="applicationRuleCards" class="application-rule-list"></div><div id="applicationRuleEmpty" class="application-rule-empty"><span class="application-empty-icon" aria-hidden="true">⌘</span><div><b>Для отдельных программ правил пока нет</b><p>Например, браузер можно направить через туннель, а игру — напрямую. Выбирать можно из установленных и запущенных приложений или по файлу.</p><span class="application-route-example"><i>Приложение</i><strong>→</strong><i>Туннель или напрямую</i></span></div></div></section>
         <section class="panel routing-presets"><div class="panel-title"><div><p class="eyebrow">ГОТОВЫЕ ПРАВИЛА</p><h2>Пресеты маршрутизации</h2><p>Выберите сервисы и категории для выбранного подключения</p></div><span id="presetCount" class="counter">0</span></div><div id="presetNotice" class="preset-notice" hidden><b>Ограничения Russia inside</b><p>Этот список уже включает Geo Block, Block, Adult, News, Anime, YouTube, HDRezka и TikTok. Несовместимые пресеты отключены.</p></div><div id="presetGrid" class="preset-grid"></div></section>
         <section class="panel failure-policy"><div><p class="eyebrow">ПОВЕДЕНИЕ ПРИ СБОЕ</p><h2>Выбранный трафик блокируется</h2><p>Пока Обход работает, выбранный трафик не выходит напрямую при недоступности туннеля. Если приложение полностью остановлено, Windows возвращается к обычному прямому подключению.</p></div></section>
         <section class="routing-tools">
@@ -168,10 +184,10 @@
           </div>
           <div class="routing-section" data-routing-section="dns">
           <section class="panel dns-resolver-panel">
-          <div class="panel-title"><div><p class="eyebrow">DNS</p><h2>Резолвер доменов</h2><p>Для доменов, направляемых через подключение или группу</p></div><span id="dnsResolverStatus" class="counter">Выключен</span></div>
+          <div class="panel-title"><div><p class="eyebrow">DNS</p><h2>DNS для выбранных сайтов</h2><p>DNS находит IP-адрес сайта по его имени. Если сайты открываются, оставьте текущие настройки.</p></div><span id="dnsResolverStatus" class="counter">Выключен</span></div>
           <div class="form-grid routing-grid dns-resolver-grid">
             <label class="check wide"><input id="dnsResolverEnabled" type="checkbox"><span><b>Включить встроенный DNS-резолвер</b><small>Запросы выбранных доменов будут отправляться через настроенный маршрут</small></span></label>
-            <label>Готовый профиль<select id="dnsPreset"><option value="custom">Свои настройки</option><option value="cloudflare">Cloudflare — без фильтрации</option><option value="google">Google — без фильтрации</option><option value="quad9">Quad9 — блокировка угроз</option><option value="quad9-unfiltered">Quad9 — без фильтрации</option><option value="adguard">AdGuard — реклама и трекеры</option><option value="controld">Control D — без фильтрации</option><option value="controld-ads">Control D — реклама и трекеры</option></select><small class="field-help">Профиль выставит адрес и bootstrap автоматически</small></label>
+            <label>Готовый профиль<select id="dnsPreset"><option value="custom">Свои настройки</option><option value="cloudflare">Cloudflare — без фильтрации</option><option value="google">Google — без фильтрации</option><option value="quad9">Quad9 — блокировка угроз</option><option value="quad9-unfiltered">Quad9 — без фильтрации</option><option value="adguard">AdGuard — реклама и трекеры</option><option value="controld">Control D — без фильтрации</option><option value="controld-ads">Control D — реклама и трекеры</option></select><small class="field-help">Обход сам заполнит адреса серверов</small></label>
             <label>Тип протокола DNS<select id="dnsProtocol"><option value="tls">DNS через TLS (DoT)</option><option value="https">DNS через HTTPS (DoH)</option></select></label>
             <label>DNS-сервер<input id="dnsServer" list="dnsServerOptions" placeholder="one.one.one.one"><datalist id="dnsServerOptions"><option value="one.one.one.one">Cloudflare</option><option value="dns.google">Google</option><option value="dns.quad9.net">Quad9</option><option value="dns.adguard-dns.com">AdGuard DNS</option><option value="p2.freedns.controld.com">Control D</option></datalist><small class="field-help">Выберите из списка или введите hostname/IP</small></label>
             <label>Bootstrap DoH<input id="dnsBootstrap" placeholder="1.1.1.1, 1.0.0.1, 8.8.8.8, 8.8.4.4"><small class="field-help">IP-адреса Cloudflare и Google через запятую, в порядке опроса</small></label>
@@ -182,7 +198,12 @@
           </section>
           </div>
           <div class="routing-section" data-routing-section="failover">
-            <section class="panel failover-panel"><div class="panel-title"><div><p class="eyebrow">ОТКАЗОУСТОЙЧИВОСТЬ</p><h2>Автоматический выбор маршрута</h2><p>Периодически проверяет реальный HTTPS-доступ через каждое подключение и выбирает рабочий маршрут</p></div></div><div class="form-grid routing-grid"><label class="check wide"><input id="failoverEnabled" type="checkbox"><span><b>Включить автоматический выбор</b><small>Нужно выбрать минимум два подключения</small></span></label><label>Частота проверки<select id="failoverInterval"><option value="10s">Каждые 10 секунд</option><option value="15s">Каждые 15 секунд</option><option value="30s">Каждые 30 секунд</option><option value="1m">Каждую минуту</option></select><small class="field-help">Нерабочий маршрут будет заменён при следующей проверке</small></label><label>Стабильность выбора<select id="failoverTolerance"><option value="80">Стабильный — разница от 80 мс</option><option value="50">Сбалансированный — от 50 мс</option><option value="20">Чувствительный — от 20 мс</option></select><small class="field-help">Меньшая разница не вызовет лишнее переключение</small></label><label class="wide">Контрольный адрес<input id="testUrl" value="https://www.gstatic.com/generate_204"><small class="field-help">Небольшая страница, доступность которой проверяется через каждый маршрут</small></label><div class="wide failover-explainer"><span><b>1</b> Проверяем все маршруты</span><span><b>2</b> Исключаем неработающие</span><span><b>3</b> Выбираем заметно более быстрый</span></div><div class="wide failover-group-field"><div class="failover-group-title"><span>Подключения для группы</span><div class="failover-group-actions"><label class="failover-select-all"><input id="failoverSelectAll" type="checkbox"><span>Выбрать все</span></label><small id="failoverSelectedCount">0 выбрано</small></div></div><div id="failoverTunnels" class="failover-tunnel-list" role="group" aria-label="Подключения для автоматического переключения"></div></div></div></section>
+            <section class="panel failover-panel"><div class="panel-title"><div><p class="eyebrow">ОТКАЗОУСТОЙЧИВОСТЬ</p><h2>Автоматический выбор маршрута</h2><p>Периодически проверяет реальный HTTPS-доступ через каждое подключение и выбирает рабочий маршрут</p></div></div><div class="form-grid routing-grid"><label class="check wide"><input id="failoverEnabled" type="checkbox"><span><b>Включить автоматический выбор</b><small>Нужно выбрать минимум два подключения</small></span></label><label>Частота проверки<select id="failoverInterval"><option value="10s">Каждые 10 секунд</option><option value="15s">Каждые 15 секунд</option><option value="30s">Каждые 30 секунд</option><option value="1m">Каждую минуту</option>
+              <option value="3m">Каждые 3 минуты</option>
+              <option value="5m">Каждые 5 минут</option>
+              <option value="10m">Каждые 10 минут</option>
+              <option value="15m">Каждые 15 минут</option>
+            </select><small class="field-help">Нерабочий маршрут будет заменён при следующей проверке</small></label><label>Стабильность выбора<select id="failoverTolerance"><option value="80">Стабильный — разница от 80 мс</option><option value="50">Сбалансированный — от 50 мс</option><option value="20">Чувствительный — от 20 мс</option></select><small class="field-help">Меньшая разница не вызовет лишнее переключение</small></label><label class="wide">Контрольный адрес<input id="testUrl" value="https://www.gstatic.com/generate_204"><small class="field-help">Небольшая страница, доступность которой проверяется через каждый маршрут</small></label><div class="wide failover-explainer"><span><b>1</b> Проверяем все маршруты</span><span><b>2</b> Исключаем неработающие</span><span><b>3</b> Выбираем заметно более быстрый</span></div><div class="failover-group-actions"><label class="failover-select-all"><input id="failoverSelectAll" type="checkbox"><span>Выбрать все</span></label><small id="failoverSelectedCount">0 выбрано</small></div></div></section>
           </div>
           <div class="routing-section" data-routing-section="lists">
           <section class="panel"><div class="panel-title"><div><p class="eyebrow">ЛОКАЛЬНО</p><h2>Собственные списки</h2><p>Домены и подсети хранятся только на этом компьютере</p></div><button id="addLocalList" class="secondary">+ Добавить</button></div><div id="localListCards" class="list-grid"></div></section>
@@ -234,23 +255,38 @@
 
   <dialog id="localDialog"><form method="dialog"><div class="dialog-head"><div><p class="eyebrow">ЛОКАЛЬНЫЙ СПИСОК</p><h2 id="localDialogTitle">Новый список</h2></div><button value="cancel" class="close">×</button></div><input id="localListId" type="hidden"><label>Название<input id="localListName" required></label><label>Домены<textarea id="localDomains" rows="8" placeholder="example.com&#10;sub.example.org"></textarea></label><label>IP и подсети<textarea id="localCidrs" rows="5" placeholder="203.0.113.0/24"></textarea></label><div class="dialog-actions"><button value="cancel" class="secondary">Отмена</button><button id="saveLocalList" value="default" class="primary">Сохранить</button></div></form></dialog>
   <dialog id="remoteDialog"><form method="dialog"><div class="dialog-head"><div><p class="eyebrow">ОНЛАЙН-СПИСОК</p><h2 id="remoteDialogTitle">Новый URL</h2></div><button value="cancel" class="close">×</button></div><input id="remoteListId" type="hidden"><label>Название<input id="remoteListName" required></label><label>URL<input id="remoteListUrl" type="url" placeholder="https://example.com/domains.txt" required></label><label>Содержимое<select id="remoteListKind"><option value="domains">Домены</option><option value="cidrs">IP и подсети</option></select></label><div class="dialog-actions"><button value="cancel" class="secondary">Отмена</button><button id="saveRemoteList" value="default" class="primary">Сохранить</button></div></form></dialog>
-  <dialog id="subscriptionDialog"><form id="subscriptionForm"><div class="dialog-head"><h2>Подключить подписку V2Ray</h2><button type="button" value="cancel" class="close" aria-label="Закрыть">×</button></div><label>HTTPS-ссылка подписки<input id="subscriptionUrl" type="password" autocomplete="off" required></label><p id="subscriptionError" class="test-result error" role="alert" hidden></p><div class="dialog-actions"><button type="button" value="cancel" class="secondary">Отмена</button><button id="attachSubscription" class="primary">Подключить</button></div></form></dialog>
-  <dialog id="proxyDialog"><form method="dialog"><div class="dialog-head"><div><p class="eyebrow">ИМПОРТ</p><h2>Импорт подключений</h2></div><button value="cancel" class="close">×</button></div><label>Что импортировать<select id="proxyImportType"><option value="connection">Одно подключение</option><option value="subscription">Разовый импорт подписки V2Ray</option></select></label><label><span id="proxyUriLabel">Ссылка подключения</span><textarea id="proxyUri" rows="5" placeholder="vless://…" autocomplete="off" spellcheck="false" aria-describedby="proxyImportHint proxyImportError"></textarea></label><p id="proxyImportHint">SOCKS5, HTTP(S), VLESS, Shadowsocks, Trojan, Hysteria2, TUIC или AnyTLS.</p><p id="proxyImportError" class="test-result error" role="alert" hidden></p><div class="dialog-actions"><button value="cancel" class="secondary">Отмена</button><button id="saveProxyUri" value="default" class="primary">Импортировать</button></div></form></dialog>
+  <dialog id="proxyDialog"><form method="dialog">
+    <div class="dialog-head"><h2>Добавить по ссылке</h2><button value="cancel" class="close" aria-label="Закрыть">×</button></div>
+    <label>Ссылка подключения или подписки V2Ray<textarea id="proxyUri" rows="4" placeholder="https://… или vless://…" autocomplete="off" spellcheck="false" aria-describedby="proxyImportHint proxyImportError"></textarea></label>
+    <label>Как добавить<select id="proxyImportType">
+      <option value="auto">Определить автоматически</option>
+      <option value="managed">Подписка с обновлениями</option>
+      <option value="subscription">Импорт списка один раз</option>
+      <option value="connection">Отдельный сервер</option>
+    </select></label>
+    <p id="proxyImportHint" aria-live="polite"></p><p id="proxyImportError" class="test-result error" role="alert" hidden></p>
+    <div class="dialog-actions"><button value="cancel" class="secondary">Отмена</button><button id="saveProxyUri" value="default" class="primary">Добавить</button></div>
+  </form></dialog>
   <dialog id="applicationPickerDialog" class="application-picker-dialog"><form method="dialog"><div class="dialog-head"><div><p class="eyebrow">ПРИЛОЖЕНИЯ</p><h2>Добавить правило</h2></div><button value="cancel" class="close">×</button></div><div class="application-picker-tabs"><button type="button" class="application-picker-tab active" data-application-picker-pane="installed">Установленные</button><button type="button" class="application-picker-tab" data-application-picker-pane="running">Запущенные</button><button type="button" class="application-picker-tab" data-application-picker-pane="files">Выбрать файл</button></div><section id="application-picker-installed" class="application-picker-pane active"><div class="application-picker-toolbar"><input id="installedApplicationSearch" type="search" placeholder="Поиск установленного приложения"><button id="refreshInstalledApplications" type="button" class="secondary">Обновить</button></div><p id="installedApplicationStatus" class="application-picker-status">Загрузка списка…</p><div id="installedApplicationList" class="application-picker-list"></div></section><section id="application-picker-running" class="application-picker-pane"><div class="application-picker-toolbar"><input id="runningApplicationSearch" type="search" placeholder="Поиск запущенного процесса"><button id="refreshRunningApplications" type="button" class="secondary">Обновить</button></div><p id="runningApplicationStatus" class="application-picker-status">Список ещё не загружен.</p><div id="runningApplicationList" class="application-picker-list"></div></section><section id="application-picker-files" class="application-picker-pane"><div class="application-file-picker"><p>Выберите один или несколько `.exe`, если приложение отсутствует в каталогах.</p><button id="browseApplicationFiles" type="button" class="secondary">Выбрать .exe</button></div><div id="fileApplicationList" class="application-picker-list"></div></section><div class="dialog-actions"><button value="cancel" class="secondary">Отмена</button><button id="addSelectedApplications" value="default" class="primary" disabled>Добавить выбранные</button></div></form></dialog>
-  <dialog id="onboardingDialog" class="onboarding-dialog"><form method="dialog"><div class="dialog-head"><div><p class="eyebrow">БЫСТРЫЙ СТАРТ</p><h2 id="onboardingTitle">Добавьте подключение</h2></div><span id="onboardingProgress" class="counter">Шаг 1 из 3</span></div><ol class="onboarding-steps"><li data-onboarding-marker="1" class="active"><b>Подключение</b><small>Импорт или ручная настройка</small></li><li data-onboarding-marker="2"><b>Правила</b><small>Готовый набор или свой выбор</small></li><li data-onboarding-marker="3"><b>Проверка</b><small>Проверка соединения и запуск</small></li></ol><section class="onboarding-page" data-onboarding-page="1"><p>Получите файл .conf или ссылку подключения у VPN-провайдера либо администратора сервера и импортируйте сюда. Обход создаёт собственное подключение: уже запущенный VPN-клиент не заменяет конфигурацию. Можно также заполнить профиль вручную.</p><div class="onboarding-actions"><button id="onboardingUseExisting" type="button" class="secondary" hidden>Использовать текущее подключение</button><button id="onboardingImportFile" type="button" class="primary">Импорт .conf</button><button id="onboardingImportLink" type="button" class="secondary">Вставить ссылку</button><button id="onboardingManual" type="button" class="secondary">Настроить вручную</button></div></section><section class="onboarding-page" data-onboarding-page="2" hidden><p>Готовые пресеты уже выбраны. Их можно оставить или настроить перед первым запуском.</p><div id="onboardingPresetSummary" class="onboarding-selection"></div><div class="onboarding-actions"><button id="onboardingUsePresets" type="button" class="primary">Оставить готовый набор</button><button id="onboardingChoosePresets" type="button" class="secondary">Настроить правила</button></div></section><section class="onboarding-page" data-onboarding-page="3" hidden><p>Перед запуском приложение выполнит реальную проверку через выбранное подключение.</p><div id="onboardingTestResult" class="test-result" role="status">Подключение ещё не проверено.</div><div class="onboarding-actions"><button id="onboardingTest" type="button" class="secondary">Проверить подключение</button><button id="onboardingStart" type="button" class="primary" disabled>Проверить и включить</button></div></section><button id="onboardingSkip" type="button" class="ghost onboarding-skip">Пропустить знакомство</button></form></dialog>
+  <dialog id="onboardingDialog" class="onboarding-dialog" aria-labelledby="onboardingTitle"><form method="dialog"><div class="dialog-head"><div><p class="eyebrow">БЫСТРЫЙ СТАРТ</p><h2 id="onboardingTitle">Добавьте подключение</h2></div><span id="onboardingProgress" class="counter">Шаг 1 из 3</span></div><ol class="onboarding-steps" aria-label="Этапы настройки">
+    <li data-onboarding-marker="1" class="active"><b>Подключение</b></li>
+    <li data-onboarding-marker="2"><b>Правила</b></li>
+    <li data-onboarding-marker="3"><b>Проверка</b></li>
+  </ol><section class="onboarding-page" data-onboarding-page="1"><p>Вставьте ссылку на сервер или подписку V2Ray от провайдера. Для WireGuard и AmneziaWG выберите файл .conf.</p><div class="onboarding-actions"><button id="onboardingUseExisting" type="button" class="secondary" hidden>Использовать текущее подключение</button><button id="onboardingImportLink" type="button" class="primary">Вставить ссылку</button><button id="onboardingImportFile" type="button" class="secondary">Файл .conf</button><button id="onboardingManual" type="button" class="secondary">Настроить вручную</button></div></section><section class="onboarding-page" data-onboarding-page="2" hidden><p>Готовые пресеты уже выбраны. Их можно оставить или настроить перед первым запуском.</p><div id="onboardingPresetSummary" class="onboarding-selection"></div><div class="onboarding-actions"><button id="onboardingUsePresets" type="button" class="primary">Оставить готовый набор</button><button id="onboardingChoosePresets" type="button" class="secondary">Настроить правила</button></div></section><section class="onboarding-page" data-onboarding-page="3" hidden><label>Сервер для проверки<select id="onboardingServer"></select></label><div id="onboardingTestResult" class="test-result" role="status">Подключение ещё не проверено.</div><div class="onboarding-actions"><button id="onboardingTest" type="button" class="secondary">Проверить подключение</button><button id="onboardingStart" type="button" class="primary" disabled>Включить сервис</button><button id="onboardingRetry" type="button" class="secondary" hidden>Добавить другую ссылку</button></div></section><button id="onboardingSkip" type="button" class="ghost onboarding-skip">Пропустить знакомство</button></form></dialog>
   <div id="toast" role="status"></div>
   <dialog id="quickHelpDialog"><form method="dialog"><div class="dialog-head"><h2>От подключения до работающего сайта</h2><button value="cancel" class="close" aria-label="Закрыть справку">×</button></div>
     <ol class="quick-help-steps">
       <li><b>Получите настройки подключения</b><p>В личном кабинете VPN-провайдера или у администратора сервера запросите файл .conf либо ссылку подключения. Обход создаёт собственное подключение: уже запущенный VPN-клиент не заменяет эти настройки.</p></li>
-      <li><b>Импортируйте и проверьте</b><p>Откройте «Подключения», импортируйте файл или ссылку и выполните проверку соединения.</p></li>
+      <li><b>Импортируйте и проверьте</b><p>В разделе «Подключения» нажмите «Вставить ссылку» для сервера или подписки. После добавления нажмите «Проверить». Если сервер не отвечает, попробуйте другой из списка.</p></li>
       <li><b>Выберите сайты</b><p>Пресеты — готовые обновляемые наборы доменов. Для своего сайта нажмите «Добавить сайт»: можно вставить полный адрес страницы. Правило охватит домен и его поддомены. После редактирования нажмите «Сохранить» в маршрутизации. Если сервис работает, правила применятся с переподключением.</p></li>
-      <li><b>Включите Обход</b><p>Нажмите «Пуск» на главной. Для резервирования добавьте минимум два подключения и включите автовыбор в его настройках.</p></li>
+      <li><b>Включите Обход</b><p>Нажмите «Подключиться» на главной. Если у вас два сервера или больше, в разделе «Подключения» можно включить «Автовыбор сервера».</p></li>
     </ol>
     <details><summary>Что проверить, если сайт открылся не полностью</summary><p>Проверьте соединение и журнал. Рекомендуемый режим TUN охватывает приложения и DNS. В настройках DNS проверьте доступность выбранного резолвера — он переводит имена сайтов в IP-адреса. Страница может загружать изображения и API с других доменов: их тоже нужно добавить в правила.</p><p>После изменения DNS закройте браузер, выполните в терминале Windows <code>ipconfig /flushdns</code> и откройте сайт снова.</p></details>
     <div class="dialog-actions"><button value="cancel" class="primary">Понятно</button></div>
   </form></dialog>
   <script src="domain-input.js"></script>
   <script src="settings-layout.js"></script>
+  <script src="desktop.js"></script>
   <script src="renderer.js"></script>
   <script src="backup-ui.js"></script>
 </body>

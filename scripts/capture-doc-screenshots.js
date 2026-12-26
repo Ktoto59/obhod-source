@@ -71,32 +71,38 @@ async function windows() {
       default: throw new Error('Documentation fixture does not support ' + method);
     }
   });
-  const win = new BrowserWindow({ show: false, width: 1280, height: 960, useContentSize: true,
+  const win = new BrowserWindow({ show: false, width: 1162, height: 710, useContentSize: true,
+    ...(process.platform === 'win32' ? { titleBarStyle: 'hidden', titleBarOverlay: { color: '#10131f', symbolColor: '#e6e8fa', height: 64 } } : {}),
     webPreferences: { preload: path.join(__dirname, 'docs-preview-preload.js'), contextIsolation: true, sandbox: true, backgroundThrottling: false } });
   await win.loadFile(path.join(root, 'windows/src/renderer/index.html'));
   await win.webContents.insertCSS('*,*::before,*::after{animation:none!important;transition:none!important}');
   for (let i = 0; i < 100; i++) {
-    if (await win.webContents.executeJavaScript('typeof config !== "undefined" && !!config && document.getElementById("tunnelCards").children.length === 3')) break;
+    if (await win.webContents.executeJavaScript('typeof config !== "undefined" && !!config && document.querySelectorAll("#tunnelCards .tunnel-card").length === 3')) break;
     await new Promise(r => setTimeout(r, 50));
   }
-  if (!await win.webContents.executeJavaScript('typeof config !== "undefined" && !!config && document.getElementById("tunnelCards").children.length === 3')) {
+  if (!await win.webContents.executeJavaScript('typeof config !== "undefined" && !!config && document.querySelectorAll("#tunnelCards .tunnel-card").length === 3')) {
     throw new Error('Windows documentation fixture did not finish loading');
   }
   await win.webContents.executeJavaScript('updateLatency(); updatePublicIp();');
   await shot(win, 'windows-home', "showView('home');");
+  win.setContentSize(1162, 810);
   await shot(win, 'windows-connections', "showView('settings'); showSettingsPane('tunnels');");
-  await shot(win, 'windows-subscription', "renderSubscription({ subscription: null }); document.getElementById('openSubscription').click();");
-  await win.webContents.executeJavaScript("document.getElementById('subscriptionDialog').close(); window.obhod.subscriptionStatus().then(renderSubscription);");
-  await shot(win, 'windows-import', "document.getElementById('importProxy').click(); document.getElementById('proxyImportType').value='subscription'; document.getElementById('proxyImportType').dispatchEvent(new Event('change')); document.getElementById('proxyUri').value='https://subscription.example.com/example';");
-  await win.webContents.executeJavaScript("document.getElementById('proxyDialog').close();");
+  await shot(win, 'windows-subscription', "config.tunnels = config.tunnels.slice(0,1); config.routing.failoverEnabled = false; renderAll(); renderSubscription({ subscription: null }); document.getElementById('importProxy').click(); document.getElementById('proxyUri').value='https://subscription.example.com/example'; renderProxyImportType();");
+  await shot(win, 'windows-import', "document.getElementById('proxyImportType').value='subscription'; renderProxyImportType();");
+  await win.webContents.executeJavaScript("document.getElementById('proxyDialog').close(); Promise.all([window.obhod.loadProfile(),window.obhod.subscriptionStatus()]).then(([saved,status])=>{config=saved;renderAll();renderSubscription(status);});");
   await shot(win, 'windows-rules', "showView('settings'); showSettingsPane('routing');");
-  await shot(win, 'windows-domain-list', "document.getElementById('addLocalList').click(); document.getElementById('localListName').value='Рабочие сайты'; document.getElementById('localDomains').value='example.com\\ndocs.example.org\\nmedia.example.net';");
+  await shot(win, 'windows-domain-list', "showRuleList('site-lists'); document.getElementById('addLocalList').click(); document.getElementById('localListName').value='Рабочие сайты'; document.getElementById('localDomains').value='example.com\\ndocs.example.org\\nmedia.example.net';");
   await win.webContents.executeJavaScript("document.getElementById('localDialog').close();");
   await shot(win, 'windows-failover', "showSettingsPane('failover'); document.querySelector('#settings-failover details').open=true;");
-  win.setContentSize(1280, 1140);
-  await shot(win, 'windows-network', "showSettingsPane('dns'); document.querySelector('#settings-dns details').open=true;");
-  win.setContentSize(1280, 960);
+  win.setContentSize(1162, 980);
+  await shot(win, 'windows-network', "showSettingsPane('network');");
+
+  await shot(win, 'windows-dns', "showSettingsPane('dns'); document.querySelector('#settings-dns details').open=true;");
+  win.setContentSize(1162, 760);
   await shot(win, 'windows-backup', "showSettingsPane('backup');");
+  win.setContentSize(1162, 710);
+  await shot(win, 'windows-core', "setRunning(false); showSettingsPane('core');");
+  await shot(win, 'windows-start', "config.tunnels=[]; config.subscriptionIds=[]; config.routing.failoverEnabled=false; config.routing.activeTunnelId=null; renderAll(); showFirstServer(); showView('home');");
   win.hide();
 }
 async function openwrt() {
@@ -164,6 +170,6 @@ app.whenReady().then(async () => {
   try {
     fs.mkdirSync(output, { recursive: true });
     session.defaultSession.webRequest.onBeforeRequest({ urls: ['http://*/*', 'https://*/*'] }, (_, callback) => callback({ cancel: true }));
-    await windows(); await openwrt(); clearTimeout(timer); app.exit(0);
+    await windows(); if (!process.argv.includes('--windows-only')) await openwrt(); clearTimeout(timer); app.exit(0);
   } catch (error) { console.error(error); clearTimeout(timer); app.exit(1); }
 });

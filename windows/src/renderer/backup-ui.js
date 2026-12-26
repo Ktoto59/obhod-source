@@ -113,7 +113,7 @@
         const result = await window.obhod.importBackup($('backupImportMode').value);
         config = result.profile; running = result.status.running;
         serviceStartedAt = result.status.startedAt || null; ruleStatus = result.status.ruleStatus || null;
-        renderAll(); setRoutingDirty(false); openTunnelEditor(config.tunnels[0]?.id || null);
+        renderAll(); setRoutingDirty(false); showFirstServer();
         $('backupResult').textContent = 'Настройки импортированы. ' + (result.checkpoint ? 'Предыдущая копия сохранена для отката.' : '');
         dialog.close();
       }

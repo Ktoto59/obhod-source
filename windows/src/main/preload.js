@@ -39,6 +39,7 @@ contextBridge.exposeInMainWorld('obhod', {
   updateStatus: () => ipcRenderer.invoke('updater:status'),
   copyDiagnostics: (text) => ipcRenderer.invoke('diagnostics:copy', text),
   exportDiagnostics: (text) => ipcRenderer.invoke('diagnostics:export', text),
+  selectCore: (reset) => ipcRenderer.invoke('core:select', reset),
   engineVersion: () => ipcRenderer.invoke('diagnostics:engine-version'),
   onUpdateEvent: (listener) => {
     const wrapped = (_event, payload) => listener(payload);

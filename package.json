@@ -1,6 +1,6 @@
 {
   "name": "obhod",
-  "version": "0.18.1",
+  "version": "0.19.0",
   "description": "Выборочная маршрутизация для Windows и OpenWrt",
   "author": "Obhod contributors",
   "license": "Apache-2.0",

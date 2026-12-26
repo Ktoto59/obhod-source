@@ -65,7 +65,7 @@ openFailoverSettings.textContent = 'Изменить группу';
 activeFailoverSummary.append(activeFailoverCopy, openFailoverSettings);
 activeTunnelField.append(activeFailoverSummary);
 document.querySelector('.routing-general .panel-title h2').textContent = 'Основные параметры';
-document.querySelector('#settings-routing > header p:last-child').textContent = 'Как направлять трафик через подключение или группу';
+document.querySelector('#settings-routing > header p:last-child').textContent = 'Выберите, что будет работать через Обход';
 
 function splitValues(value) {
   return String(value || '').split(/[\r\n,\s]+/).map((item) => item.trim()).filter(Boolean);
@@ -146,10 +146,11 @@ function showView(name) {
 }
 
 function showSettingsPane(name) {
+  if (name === 'failover') name = 'tunnels';
   document.querySelectorAll('.settings-pane').forEach((pane) => pane.classList.toggle('active', pane.id === `settings-${name}`));
   document.querySelectorAll('.settings-tab').forEach((button) => button.classList.toggle('active', button.dataset.settingsPane === name));
   document.querySelector('.settings-tabs').hidden = ['tunnels', 'routing'].includes(name);
-  document.querySelector('.routing-save-bar').hidden = ['tunnels', 'backup', 'app'].includes(name);
+  document.querySelector('.routing-save-bar').hidden = ['backup', 'app', 'core'].includes(name) || (name === 'tunnels' && !routingSaveDirty);
   updateNavigation('settings');
   resetScroll();
 }
@@ -186,9 +187,35 @@ function renderUpdateState(state = updaterState) {
   $('updateBannerVersion').textContent = updaterState.version ? `v${updaterState.version}` : '';
 }
 
+let checkingCore = false;
+function updateCoreControls() {
+  $('pickCore').disabled = $('resetCore').disabled = running || checkingCore;
+  $('coreVersion').textContent = checkingCore ? 'Проверяем совместимость…' : engineVersion;
+}
+for (const id of ['pickCore', 'resetCore']) {
+  $(id).addEventListener('click', async () => {
+    checkingCore = true;
+    updateCoreControls();
+    try {
+      const result = await window.obhod.selectCore(id === 'resetCore');
+      if (!result) return;
+      engineVersion = result.version;
+      $('resetCore').hidden = !result.custom;
+      $('coreSource').textContent = result.custom ? 'Выбранное ядро · до выхода из приложения' : 'Встроенное ядро';
+      renderSummary();
+    } catch (error) {
+      toast(cleanErrorMessage(error), true);
+    } finally {
+      checkingCore = false;
+      updateCoreControls();
+    }
+  });
+}
+
 function setRunning(value) {
   const stateChanged = running !== value;
   running = value;
+  updateCoreControls();
   if (!running) serviceStartedAt = null;
   const tunnel = activeTunnel();
   const homeView = $('view-home');
@@ -218,28 +245,22 @@ function setRunning(value) {
   $('powerButton').classList.toggle('running', running);
   $('powerButton').setAttribute('aria-pressed', String(running));
   $('powerButton').setAttribute('aria-label', running ? 'Выключить Обход' : 'Включить Обход');
-  $('powerButton').querySelector('b').textContent = running ? 'СТОП' : 'ПУСК';
-  $('serviceTitle').textContent = running ? 'Маршрутизация активна' : 'Маршрутизация выключена';
-  $('homeRouteStatus').textContent = running
-    ? (config.routing.failoverEnabled ? 'Автовыбор' : 'Активен') : 'Выключен';
-  $('serviceText').textContent = running
-    ? (config.routing.failoverEnabled
-      ? `Активна группа автоматического переключения из ${config.routing.failoverTunnelIds.length} подключений.`
-      : `Выбранный трафик направляется через «${tunnel?.name || 'подключение'}».`)
-    : 'Настройте подключение и правила, затем включите сервис.';
+  paintDashboard();
   if (running) {
     setTimeout(updateLatency, 300);
     setTimeout(updatePublicIp, 500);
   }
   else {
     $('homeLatency').textContent = 'Не проверено';
-    $('homeLatencyDetail').textContent = 'Запустите маршрутизацию';
+    $('homeLatencyDetail').textContent = 'Измерим после подключения';
     $('homeHealthCard').classList.remove('available', 'unavailable');
+    $('homePublicIp').textContent = '—';
   }
 }
 
 function setRoutingDirty(value) {
   routingSaveDirty = value;
+  if ($('settings-tunnels').classList.contains('active')) document.querySelector('.routing-save-bar').hidden = !value;
   $('cancelRouting').disabled = !value;
   $('saveRouting').disabled = !value;
   $('routingSaveHint').textContent = value ? 'Есть несохранённые изменения' : 'Все изменения сохранены';
@@ -251,9 +272,9 @@ async function updatePublicIp() {
   publicIpUpdating = true;
   try {
     publicIp = await window.obhod.publicIp();
-    $('homePublicIp').textContent = `Внешний IP системы: ${publicIp}`;
+    if (running) $('homePublicIp').textContent = publicIp;
   } catch {
-    $('homePublicIp').textContent = 'Внешний IP системы: недоступен';
+    if (running) $('homePublicIp').textContent = 'Недоступен';
   } finally {
     publicIpUpdating = false;
   }
@@ -265,6 +286,7 @@ async function updateLatency() {
   if ($('homeLatency').textContent === 'Не проверено') $('homeLatencyDetail').textContent = 'Проверяем через активный маршрут…';
   try {
     const result = await window.obhod.connectionInfo(config);
+    if (!running) return;
     $('homeTunnel').textContent = result.name;
     $('homeTunnel').title = result.name;
     $('homeProtocol').textContent = (result.automatic ?? config.routing.failoverEnabled)
@@ -275,6 +297,10 @@ async function updateLatency() {
     $('homeLatencyDetail').textContent = available
       ? 'Контрольный HTTPS-запрос прошёл через маршрут'
       : result.waiting ? 'Ожидаем штатную проверку автовыбора' : 'Контрольный адрес не ответил через маршрут';
+    if (!available && !result.waiting) {
+      $('homeIssue').querySelector('span').textContent = 'Сервер не ответил на проверку. Если сайты не открываются, попробуйте другой.';
+      $('homeIssue').hidden = false;
+    } else if (available) $('homeIssue').hidden = true;
     $('homeHealthCard').classList.toggle('available', available);
     $('homeHealthCard').classList.toggle('unavailable', !available && !result.waiting);
   } catch {
@@ -289,7 +315,7 @@ async function updateLatency() {
 
 function updateRuntimeStats() {
   if (!running || !serviceStartedAt) {
-    $('homeUptime').textContent = 'не запущен';
+    $('homeUptime').textContent = 'Сервис остановлен';
     return;
   }
   const seconds = Math.max(0, Math.floor((Date.now() - new Date(serviceStartedAt).getTime()) / 1000));
@@ -302,27 +328,70 @@ function setConnecting(value) {
   $('view-home').classList.toggle('service-connecting', value);
   document.querySelector('.app-shell').classList.toggle('service-connecting', value);
   $('tunnelVisual').classList.toggle('connecting', value);
-  if (value) {
-    $('powerButton').querySelector('b').textContent = 'ЗАПУСК';
-    $('serviceTitle').textContent = 'Подключаем туннель…';
-    $('serviceText').textContent = 'Проверяем конфигурацию и поднимаем маршрут.';
-  } else if (!running) {
-    $('powerButton').querySelector('b').textContent = 'ПУСК';
-    $('serviceTitle').textContent = 'Маршрутизация выключена';
-    $('serviceText').textContent = 'Настройте подключение и правила, затем включите сервис.';
-  }
+  paintDashboard();
 }
+
+function paintDashboard() {
+  const waiting = $('tunnelVisual').classList.contains('connecting');
+  const empty = !config.tunnels.length && !running;
+  $('view-home').classList.toggle('first-visit', empty);
+  $('welcome').hidden = !empty;
+  $('dashboard').hidden = empty;
+  $('powerButton').querySelector('b').textContent = waiting ? 'Подождите…' : running ? 'Отключиться' : 'Подключиться';
+  $('serviceTitle').textContent = waiting ? 'Подключаемся…' : running ? 'Обход включён' : 'Обход выключен';
+  $('homeRouteStatus').textContent = waiting ? 'Проверяем настройки' : running ? 'Подключено' : 'Нет подключения';
+  $('serviceText').textContent = running
+    ? 'Выбранные сайты и приложения используют Обход.'
+    : 'Подключите выбранные сайты и приложения. Остальной трафик пойдёт напрямую.';
+  $('serverCaption').textContent = config.routing.failoverEnabled ? 'Автовыбор' : 'Выбранный сервер';
+  if (empty) $('homeIssue').hidden = true;
+}
+
+function goToServers() {
+  showView('settings');
+  showSettingsPane('tunnels');
+  $('serverFilter').value = '';
+  $('countryFilter').value = '';
+  filterServers();
+}
+
+$('chooseRoute').addEventListener('click', () => {
+  goToServers();
+  if (config.routing.failoverEnabled) showSettingsPane('failover');
+});
+$('tryAnother').addEventListener('click', goToServers);
+$('chooseRules').addEventListener('click', () => showRoutingSection('routing'));
+$('startHelp').addEventListener('click', () => showView('help'));
+$('startManual').addEventListener('click', () => { goToServers(); $('newTunnel').click(); });
+$('startFile').addEventListener('click', () => $('importTunnel').click());
+$('startUrl').addEventListener('paste', event => {
+  const text = event.clipboardData.getData('text/plain').trim();
+  if (!/[\r\n]/.test(text)) return;
+  event.preventDefault();
+  $('importProxy').click();
+  $('proxyUri').value = text;
+  $('startUrl').value = '';
+  renderProxyImportType();
+});
+$('startLink').addEventListener('submit', event => {
+  event.preventDefault();
+  $('importProxy').click();
+  $('proxyUri').value = $('startUrl').value;
+  $('startUrl').value = '';
+  renderProxyImportType();
+  $('saveProxyUri').focus();
+});
 
 function renderSummary() {
   const tunnel = activeTunnel();
   const tunnelTitle = config.routing.failoverEnabled
     ? `Автовыбор · ${config.routing.failoverTunnelIds.length}` : (tunnel?.name || 'Не выбран');
-  $('homeTunnel').textContent = tunnelTitle;
-  $('homeProtocol').textContent = config.routing.failoverEnabled ? 'Подключение выбирается автоматически' : (tunnel ? protocolTitle(tunnel.type) : '—');
+  $('homeTunnel').textContent = config.routing.failoverEnabled ? 'Серверов в группе · ' + config.routing.failoverTunnelIds.length : tunnelTitle;
+  $('homeProtocol').textContent = config.routing.failoverEnabled ? 'Изменить состав группы' : (tunnel ? protocolTitle(tunnel.type) : '—');
   const modeTitle = { tun: 'TUN', 'system-proxy': 'Прокси Windows', 'local-proxy': 'Локальный прокси' }[config.routing.trafficMode] || 'TUN';
   $('homeMode').textContent = modeTitle;
   $('homeMode').title = modeTitle;
-  $('homeTunnel').title = tunnelTitle;
+  $('homeTunnel').title = $('homeTunnel').textContent;
   const enabledLists = [...config.routing.localLists, ...config.routing.remoteLists].filter((item) => item.enabled).length;
   const enabledApplications = (config.routing.applicationRules || []).filter((item) => item.enabled).length;
   const configuredSources = config.routing.presetIds.length + enabledLists;
@@ -335,35 +404,184 @@ function renderSummary() {
   const entriesLabel = shownStatus?.entriesComplete === false
     ? `не менее ${shownStatus.knownEntries} записей` : `${shownStatus?.knownEntries ?? 0} записей`;
   $('homeRuleDetail').textContent = shownStatus
-    ? `${entriesLabel} · ${shownStatus.sourcesReady} источников`
-    : `${config.routing.presetIds.length} пресетов · ${enabledLists} своих списков`;
+    ? entriesLabel
+    : `Готовые наборы · ${config.routing.presetIds.length}   /   Свои списки · ${enabledLists}`;
   if (enabledApplications) $('homeRuleDetail').textContent += ` · ${enabledApplications} прилож.`;
   const hasWarnings = Boolean(shownStatus?.warnings?.length);
-  $('homeRulesCard').classList.toggle('warning', hasWarnings);
+  $('chooseRules').classList.toggle('warning', hasWarnings);
   if (hasWarnings) $('homeRuleDetail').textContent = `${shownStatus.warnings.length} предупрежд. · ${entriesLabel}`;
-  $('homePublicIp').textContent = publicIp ? `Внешний IP системы: ${publicIp}` : 'Внешний IP системы: —';
+  $('homePublicIp').textContent = running && publicIp ? publicIp : '—';
   $('sideTunnel').textContent = tunnelTitle;
   updateRuntimeStats();
 }
 
-function makeTunnelCard(tunnel) {
-  const card = document.createElement('button');
-  card.className = `tunnel-card${editingTunnelId === tunnel.id ? ' active' : ''}`;
-  card.type = 'button';
-  if (tunnel.id === config.routing.activeTunnelId) {
-    const active = document.createElement('span'); active.className = 'active-label'; active.textContent = 'АКТИВНЫЙ'; card.append(active);
-  }
-  const name = document.createElement('b'); name.textContent = tunnel.name;
-  const protocol = document.createElement('small'); protocol.className = 'protocol-label'; protocol.textContent = protocolTitle(tunnel.type);
-  if (config.subscriptionIds?.includes(tunnel.id)) protocol.textContent += ' · Подписка';
-  const endpoint = document.createElement('small'); endpoint.textContent = `${tunnel.endpointHost || tunnel.server}:${tunnel.endpointPort || tunnel.serverPort}`;
-  card.append(name, protocol, endpoint);
-  card.addEventListener('click', () => openTunnelEditor(tunnel.id));
-  return card;
+const checks = new Map();
+
+function openServerSheet(id) {
+  openTunnelEditor(id);
+  $('editorSheet').showModal();
+  $('editorSheet').scrollTop = 0;
 }
 
-function renderTunnels() {
-  const cards = config.tunnels.map(makeTunnelCard);
+$('closeEditor').addEventListener('click', () => $('editorSheet').close());
+$('editorSheet').addEventListener('close', () => {
+  showFirstServer();
+  if (onboardingActive && onboardingStep === 1 && !config.tunnels.length) showOnboardingStep(1);
+});
+
+const regionNames = new Intl.DisplayNames(['ru'], { type: 'region', fallback: 'none' });
+
+// Location is a display hint from the provider, never a routing or GeoIP decision.
+function serverCountry(name) {
+  const flag = name.match(/\p{Regional_Indicator}{2}/u)?.[0];
+  const code = flag
+    ? Array.from(flag, ch => String.fromCharCode(ch.codePointAt(0) - 0x1f1e6 + 65)).join('')
+    : name.match(/^\s*([A-Z]{2})(?=[\s|·:_-])/)?.[1];
+  return code && regionNames.of(code) || '';
+}
+
+function filterServers() {
+  const query = $('serverFilter').value.trim().toLowerCase();
+  const country = $('countryFilter').value;
+  let matches = 0;
+  for (const source of document.querySelectorAll('.server-source')) {
+    const rows = source.querySelectorAll('.server-row');
+    let visible = 0;
+    for (const row of rows) {
+      row.hidden = !row.dataset.search.includes(query) || Boolean(country && row.dataset.country !== country);
+      if (!row.hidden) visible++;
+    }
+    for (const group of source.querySelectorAll('.country-group')) {
+      const found = group.querySelectorAll('.server-row:not([hidden])').length;
+      group.hidden = !found;
+      group.querySelector('summary span').textContent = group.dataset.name + ' · ' + found;
+      if ((query || country) && found) group.open = true;
+    }
+    source.hidden = !visible;
+    source.querySelector('.source-count').textContent = visible === rows.length ? visible : visible + ' из ' + rows.length;
+    if ((query || country) && visible) source.open = true;
+    matches += visible;
+  }
+  $('noMatches').hidden = !(query || country) || matches > 0;
+  updateFailoverSelectionCount();
+}
+$('serverFilter').addEventListener('input', filterServers);
+$('countryFilter').addEventListener('change', filterServers);
+
+function makeTunnelCard(tunnel, checked) {
+  const row = document.createElement('div');
+  const selected = tunnel.id === config.routing.activeTunnelId;
+  row.className = 'server-row';
+  row.innerHTML = '<input type="checkbox" class="auto-member"><button class="tunnel-card"><span><b></b><small></small></span></button><span class="protocol"></span><button class="probe">Проверить</button><button class="pick"></button><button class="inspect" aria-label="Параметры сервера" title="Параметры сервера">•••</button>';
+  const card = row.querySelector('.tunnel-card');
+  const protocol = protocolTitle(tunnel.type);
+  const address = (tunnel.endpointHost || tunnel.server) + ':' + (tunnel.endpointPort || tunnel.serverPort);
+  row.dataset.country = serverCountry(tunnel.name) || 'Не указана';
+  row.dataset.search = [tunnel.name, protocol, address, row.dataset.country].join(' ').toLowerCase();
+  const member = row.querySelector('.auto-member');
+  member.value = tunnel.id;
+  member.checked = checked;
+  member.setAttribute('aria-label', 'Автовыбор · ' + tunnel.name);
+  member.addEventListener('change', () => {
+    updateFailoverSelectionCount();
+    setRoutingDirty(true);
+  });
+  card.querySelector('b').textContent = tunnel.name;
+  card.querySelector('small').textContent = address;
+  card.title = tunnel.name;
+  row.querySelector('.protocol').textContent = protocol;
+  const probe = row.querySelector('.probe');
+  const pick = row.querySelector('.pick');
+  const inspect = row.querySelector('.inspect');
+  const key = [tunnel.id, address, config.subscriptionRevision].join('|');
+  const paintProbe = () => {
+    const state = checks.get(key);
+    probe.textContent = state?.label || 'Проверить';
+    probe.disabled = state?.busy || false;
+    probe.title = state?.error || 'Проверить подключение';
+    probe.classList.toggle('failed', Boolean(state?.error));
+    probe.classList.toggle('passed', Boolean(state && !state.error && !state.busy));
+  };
+  paintProbe();
+  probe.addEventListener('click', async () => {
+    checks.set(key, { busy: true, label: 'Проверяем…' });
+    paintProbe();
+    try {
+      const result = await window.obhod.testTunnel(tunnel);
+      checks.set(key, { label: result.latency + ' мс' });
+    } catch (error) {
+      const message = cleanErrorMessage(error);
+      checks.set(key, { label: 'Нет ответа', error: message });
+      toast(message + ' Попробуйте другой сервер.', true);
+    }
+    if (row.isConnected) paintProbe();
+    else renderServerCards();
+  });
+  pick.disabled = selected;
+  pick.textContent = selected ? '✓ Основной' : 'Выбрать';
+  pick.addEventListener('click', () => selectServer(tunnel.id));
+  inspect.addEventListener('click', () => openServerSheet(tunnel.id));
+  card.addEventListener('click', () => openServerSheet(tunnel.id));
+  return row;
+}
+
+function groupByCountry(rows, container) {
+  if (rows.length < 8) return rows;
+  const groups = new Map();
+  for (const row of rows) {
+    const name = row.dataset.country;
+    if (!groups.has(name)) groups.set(name, []);
+    groups.get(name).push(row);
+  }
+  // Avoid repeating a heading for every single-server location.
+  if (groups.size < 2 || ![...groups.values()].some(items => items.length > 1)) return rows;
+  const singles = [];
+  for (const [name, items] of groups) {
+    if (items.length > 1) continue;
+    singles.push(items[0]);
+    groups.delete(name);
+  }
+  const names = [...groups.keys()].sort((a, b) => a.localeCompare(b, 'ru'));
+  if (singles.length) {
+    names.push('Другие локации');
+    groups.set('Другие локации', singles);
+  }
+  const expanded = new Set([...container.querySelectorAll('details[open]')].map(group => group.dataset.name));
+  return names.map(name => {
+    const group = document.createElement('details');
+    group.className = 'country-group';
+    group.dataset.name = name;
+    group.open = expanded.has(name);
+    const heading = document.createElement('summary');
+    heading.innerHTML = '<span></span><small></small>';
+    group.append(heading, ...groups.get(name));
+    return group;
+  });
+}
+
+function renderServerCards(selection = new Set([...document.querySelectorAll('.auto-member:checked')].map(input => input.value))) {
+  const managed = new Set(config.subscriptionIds);
+  const countries = new Map();
+  for (const fromSubscription of [true, false]) {
+    const source = $(fromSubscription ? 'managedServers' : 'personalServers');
+    const rows = config.tunnels.filter(item => managed.has(item.id) === fromSubscription)
+      .map(item => makeTunnelCard(item, selection.has(item.id)));
+    for (const row of rows) {
+      const country = row.dataset.country;
+      countries.set(country, (countries.get(country) || 0) + 1);
+    }
+    const container = source.querySelector('.server-items');
+    container.replaceChildren(...(fromSubscription ? groupByCountry(rows, container) : rows));
+  }
+  const filter = $('countryFilter');
+  const previous = filter.value;
+  filter.replaceChildren(new Option('Все страны', ''));
+  for (const country of [...countries.keys()].sort((a,b) => a.localeCompare(b, 'ru'))) {
+    filter.add(new Option(country + ' · ' + countries.get(country), country));
+  }
+  filter.hidden = countries.size < 2;
+  if (!filter.hidden && countries.has(previous)) filter.value = previous;
+  $('tunnelCards').querySelector('.draft')?.remove();
   if (creatingTunnel) {
     const draft = document.createElement('div');
     draft.className = 'tunnel-card draft active';
@@ -371,46 +589,57 @@ function renderTunnels() {
     const name = document.createElement('b'); name.textContent = 'Новое подключение';
     const hint = document.createElement('small'); hint.textContent = 'Черновик ещё не сохранён';
     draft.append(badge, name, hint);
-    cards.unshift(draft);
+    $('tunnelCards').prepend(draft);
   }
-  $('tunnelCards').replaceChildren(...cards);
-  $('tunnelEmpty').hidden = config.tunnels.length > 0;
+  filterServers();
+  const empty = !config.tunnels.length && !creatingTunnel;
+  $('tunnelEmpty').hidden = !empty;
+  $('serverFilter').disabled = empty;
+  if (empty) $('noMatches').hidden = true;
+  $('tunnelEditor').hidden = empty;
   $('tunnelCount').textContent = String(config.tunnels.length);
+}
+
+function renderTunnels() {
+  renderServerCards(new Set(config.routing.failoverTunnelIds));
   const select = $('activeTunnel');
   select.replaceChildren();
-  const failoverList = $('failoverTunnels');
-  failoverList.replaceChildren();
   if (!config.tunnels.length) {
     const option = document.createElement('option'); option.value = ''; option.textContent = 'Сначала создайте туннель'; select.append(option);
   } else {
     for (const tunnel of config.tunnels) {
       const option = document.createElement('option'); option.value = tunnel.id; option.textContent = tunnel.name; select.append(option);
-      const failoverOption = document.createElement('label'); failoverOption.className = 'failover-tunnel-option';
-      const failoverInput = document.createElement('input'); failoverInput.type = 'checkbox'; failoverInput.value = tunnel.id;
-      failoverInput.checked = config.routing.failoverTunnelIds.includes(tunnel.id);
-      const copy = document.createElement('span');
-      const title = document.createElement('b'); title.textContent = tunnel.name;
-      const details = document.createElement('small');
-      details.textContent = `${protocolTitle(tunnel.type)} · ${tunnel.endpointHost || tunnel.server}:${tunnel.endpointPort || tunnel.serverPort}`;
-      copy.append(title, details); failoverOption.append(failoverInput, copy); failoverList.append(failoverOption);
-      failoverInput.addEventListener('change', updateFailoverSelectionCount);
     }
     select.value = config.routing.activeTunnelId || config.tunnels[0].id;
-  }
-  if (!config.tunnels.length) {
-    const empty = document.createElement('p'); empty.className = 'failover-tunnel-empty'; empty.textContent = 'Сначала создайте подключения.';
-    failoverList.append(empty);
   }
   updateFailoverSelectionCount();
 }
 
 function updateFailoverSelectionCount() {
-  const inputs = [...document.querySelectorAll('#failoverTunnels input')];
+  const inputs = [...document.querySelectorAll('.auto-member')];
   const count = inputs.filter((input) => input.checked).length;
   $('failoverSelectedCount').textContent = `Выбрано: ${count}`;
-  $('failoverSelectAll').checked = inputs.length > 0 && count === inputs.length;
-  $('failoverSelectAll').indeterminate = count > 0 && count < inputs.length;
-  $('failoverSelectAll').disabled = inputs.length === 0;
+  const visible = inputs.filter(input => !input.closest('.server-row').hidden);
+  const selected = visible.filter(input => input.checked).length;
+  $('failoverSelectAll').checked = visible.length > 0 && selected === visible.length;
+  $('failoverSelectAll').indeterminate = selected > 0 && selected < visible.length;
+  $('failoverSelectAll').disabled = visible.length === 0;
+  $('failoverSelectAll').nextElementSibling.textContent = visible.length === inputs.length ? 'Выбрать все' : 'Все найденные';
+  const toggle = $('failoverEnabled');
+  $('tunnelCards').classList.toggle('automatic', toggle.checked);
+  for (const country of document.querySelectorAll('.country-group')) {
+    const label = country.querySelector('summary small');
+    const selectedHere = country.querySelectorAll('.server-row:not([hidden]) .auto-member:checked').length;
+    label.textContent = toggle.checked ? 'В автовыборе · ' + selectedHere : '';
+  }
+  $('failoverSelectAll').closest('.failover-group-actions').hidden = !toggle.checked;
+  $('useServer').hidden = creatingTunnel || !editingTunnelId || toggle.checked || editingTunnelId === config.routing.activeTunnelId;
+  toggle.disabled = inputs.length < 2 && !toggle.checked;
+  toggle.closest('label').querySelector('small').textContent = toggle.disabled
+    ? 'Доступен, когда есть хотя бы два сервера.'
+    : toggle.checked ? (count < 2 ? 'Отметьте хотя бы два сервера.' : 'Обход проверяет отмеченные серверы и выбирает быстрый и доступный.')
+      : 'Если сервер перестанет отвечать, Обход сможет выбрать другой.';
+  document.querySelector('#settings-failover > details').hidden = !toggle.checked;
 }
 
 function emptyTunnel() {
@@ -467,6 +696,12 @@ function renderProtocolFields(type) {
   $('proxyMinIdleLabel').hidden = !anytls;
 }
 
+function showFirstServer() {
+  const id = config.routing.activeTunnelId || config.tunnels[0]?.id;
+  if (id) openTunnelEditor(id);
+  else { editingTunnelId = null; creatingTunnel = false; renderTunnels(); }
+}
+
 function openTunnelEditor(id = null, imported = null) {
   const tunnel = imported || config.tunnels.find((item) => item.id === id) || emptyTunnel();
   const managed = config.subscriptionIds?.includes(id) === true;
@@ -476,11 +711,11 @@ function openTunnelEditor(id = null, imported = null) {
   renderProtocolFields($('tunnelType').value);
   $('tunnelEditor').classList.toggle('creating', creatingTunnel);
   $('tunnelEditor').classList.toggle('editing', !creatingTunnel);
-  $('tunnelEditorEyebrow').textContent = creatingTunnel ? 'СОЗДАНИЕ' : 'РЕДАКТИРОВАНИЕ';
+  $('tunnelEditorEyebrow').textContent = creatingTunnel ? 'СОЗДАНИЕ' : 'СЕРВЕР';
   $('tunnelEditorTitle').textContent = creatingTunnel ? 'Новое подключение' : tunnel.name;
   $('tunnelEditorHint').textContent = creatingTunnel
     ? 'Создаётся отдельный профиль — существующие подключения не изменятся.'
-    : 'Изменения будут сохранены в этом подключении.';
+    : protocolTitle(tunnel.type) + ' · ' + (tunnel.endpointHost || tunnel.server) + ':' + (tunnel.endpointPort || tunnel.serverPort);
   $('tunnelEditorMode').textContent = creatingTunnel ? 'НОВЫЙ' : 'СОХРАНЁН';
   if (managed) {
     $('tunnelEditorHint').textContent = 'Параметры загружаются из подписки.';
@@ -528,11 +763,14 @@ function openTunnelEditor(id = null, imported = null) {
   $('proxyIdleCheck').value = tunnel.idleSessionCheckInterval || '30s';
   $('proxyIdleTimeout').value = tunnel.idleSessionTimeout || '30s';
   $('proxyMinIdle').value = tunnel.minIdleSession || 0;
+  $('serverDetails').open = creatingTunnel;
+  $('serverDetails').hidden = managed;
   $('tunnelEditorFields').inert = managed;
+  clearTunnelFieldErrors();
   $('saveTunnel').hidden = managed;
   $('deleteTunnel').hidden = !id || managed;
   $('tunnelTestResult').hidden = true;
-  renderTunnels();
+  renderServerCards();
 }
 
 function diagnosticsReport() {
@@ -893,6 +1131,7 @@ function renderRoutingSettings() {
   $('launchAtLogin').checked = config.routing.launchAtLogin === true;
   $('startOnLaunch').checked = config.routing.startOnLaunch === true;
   $('failoverEnabled').checked = config.routing.failoverEnabled === true;
+  updateFailoverSelectionCount();
   const failoverNames = config.routing.failoverTunnelIds
     .map((id) => config.tunnels.find((item) => item.id === id)?.name)
     .filter(Boolean);
@@ -938,10 +1177,21 @@ function renderTrafficMode() {
   }
 }
 
-function showRoutingSection(name, scroll = false) {
+function showRuleList(name) {
+  for (const button of document.querySelectorAll('[data-rules]')) {
+    const active = button.dataset.rules === name;
+    document.querySelector('#settings-routing .' + button.dataset.rules).hidden = !active;
+    button.setAttribute('aria-pressed', String(active));
+  }
+}
+document.querySelectorAll('[data-rules]').forEach(button => {
+  button.addEventListener('click', () => showRuleList(button.dataset.rules));
+});
+
+function showRoutingSection(name) {
   showView('settings');
   showSettingsPane({ service: 'general', lists: 'routing' }[name] || name);
-  if (name === 'lists' && scroll) document.querySelector('.site-lists').scrollIntoView();
+  if (name === 'lists') showRuleList('site-lists');
 }
 
 function renderDnsResolverState() {
@@ -1003,7 +1253,7 @@ function openRemoteDialog(list = null) {
 async function persist(message = 'Изменения сохранены') {
   const saved = await window.obhod.saveProfile(config);
   if (!saved) return;
-  config = saved; renderAll(); toast(message);
+  config = saved; renderChangedServers(); toast(message);
 }
 
 function renderAll() {
@@ -1019,15 +1269,33 @@ document.querySelectorAll('.routing-section-tab').forEach((button) => {
   button.addEventListener('click', () => showRoutingSection(button.dataset.routingSectionTarget));
 });
 openFailoverSettings.addEventListener('click', () => {
-  showRoutingSection('failover', true);
+  showRoutingSection('failover');
+});
+function selectServer(id) {
+  if (routingSaveDirty) {
+    toast('Сначала сохраните или отмените изменения настроек.');
+    return;
+  }
+  $('editorSheet').close();
+  $('activeTunnel').value = id;
+  setRoutingDirty(true);
+  $('saveRouting').click();
+}
+$('useServer').addEventListener('click', () => selectServer(editingTunnelId));
+$('failoverEnabled').addEventListener('change', () => {
+  if ($('failoverEnabled').checked && document.querySelectorAll('.auto-member:checked').length < 2) {
+    for (const input of document.querySelectorAll('.auto-member')) input.checked = true;
+  }
+  updateFailoverSelectionCount();
 });
 $('failoverSelectAll').addEventListener('change', () => {
-  for (const input of document.querySelectorAll('#failoverTunnels input')) input.checked = $('failoverSelectAll').checked;
+  for (const input of document.querySelectorAll('.server-row:not([hidden]) .auto-member')) input.checked = $('failoverSelectAll').checked;
   updateFailoverSelectionCount();
 });
 document.querySelectorAll('dialog .close[value="cancel"], dialog .dialog-actions button[value="cancel"]').forEach((button) => {
   button.addEventListener('click', (event) => {
     event.preventDefault();
+    if (button.closest('dialog') === $('proxyDialog') && $('proxyUri').disabled) return;
     button.closest('dialog').close('cancel');
   });
 });
@@ -1064,7 +1332,7 @@ $('exportLog').addEventListener('click', () => guarded(async () => {
   const result = await window.obhod.exportDiagnostics(diagnosticsReport());
   if (result?.exported) toast('Диагностический отчёт сохранён');
 }));
-$('newTunnel').addEventListener('click', () => openTunnelEditor());
+$('newTunnel').addEventListener('click', () => openServerSheet(null));
 $('tunnelEditor').addEventListener('input', (event) => {
   const label = event.target.closest('label.field-error');
   if (!label) return;
@@ -1083,14 +1351,12 @@ $('tunnelType').addEventListener('change', () => {
   }
   renderProtocolFields(type);
 });
-$('cancelTunnel').addEventListener('click', () => {
-  editingTunnelId = null; openTunnelEditor(config.tunnels[0]?.id || null);
-  if (onboardingActive && onboardingStep === 1 && !config.tunnels.length) showOnboardingStep(1);
-});
+$('cancelTunnel').addEventListener('click', () => $('editorSheet').close());
 $('proxyDialog').addEventListener('close', () => {
   if (onboardingActive && onboardingStep === 1 && !config.tunnels.length) showOnboardingStep(1);
 });
 $('testTunnel').addEventListener('click', () => guarded(async () => {
+  const testedId = editingTunnelId;
   const button = $('testTunnel');
   const resultBox = $('tunnelTestResult');
   clearTunnelFieldErrors();
@@ -1098,12 +1364,18 @@ $('testTunnel').addEventListener('click', () => guarded(async () => {
   resultBox.hidden = false; resultBox.className = 'test-result pending'; resultBox.textContent = 'Проверяем конфигурацию и адрес сервера…';
   try {
     const result = await window.obhod.testTunnel(validateTunnelRequiredFields(tunnelFromEditor()));
+    if (testedId !== editingTunnelId) return;
     resultBox.className = 'test-result success';
     resultBox.textContent = `${result.message} ${result.latency} мс`;
   } catch (error) {
+    if (testedId !== editingTunnelId) return;
     const message = cleanErrorMessage(error);
     if (!document.querySelector('#tunnelEditor .field-error')) showTunnelFieldError(message);
-    resultBox.className = 'test-result error'; resultBox.textContent = message; throw error;
+    resultBox.className = 'test-result error';
+    resultBox.textContent = message + (config.tunnels.length > 1
+      ? ' Выберите другой сервер в списке и нажмите «Проверить».'
+      : ' Проверьте интернет и уточните у провайдера, действует ли ссылка.');
+    throw error;
   } finally {
     button.disabled = false; button.textContent = 'Проверить';
   }
@@ -1117,7 +1389,10 @@ $('saveTunnel').addEventListener('click', () => guarded(async () => {
     if (!config.routing.activeTunnelId) config.routing.activeTunnelId = tunnel.id;
     editingTunnelId = tunnel.id;
     creatingTunnel = false;
-    await persist('Туннель сохранён');
+    checks.clear();
+    await persist('Подключение сохранено');
+    $('editorSheet').close();
+    openTunnelEditor(tunnel.id);
     if (onboardingActive) showOnboardingStep(2);
   } catch (error) {
     if (!document.querySelector('#tunnelEditor .field-error')) showTunnelFieldError(cleanErrorMessage(error));
@@ -1127,19 +1402,21 @@ $('saveTunnel').addEventListener('click', () => guarded(async () => {
 $('deleteTunnel').addEventListener('click', () => guarded(async () => {
   config.tunnels = config.tunnels.filter((item) => item.id !== editingTunnelId);
   if (config.routing.activeTunnelId === editingTunnelId) config.routing.activeTunnelId = config.tunnels[0]?.id || null;
-  editingTunnelId = null; await persist('Туннель удалён'); openTunnelEditor(config.tunnels[0]?.id || null);
+  editingTunnelId = null; await persist('Туннель удалён'); $('editorSheet').close(); showFirstServer();
 }));
 $('importTunnel').addEventListener('click', () => $('tunnelFile').click());
 
 function renderSubscription(status) {
   const { subscription, busy, pending } = status;
   $('subscriptionSettings').hidden = !subscription;
-  $('openSubscription').hidden = Boolean(subscription);
-  $('openSubscription').disabled = busy;
-  for (const id of ['subscriptionInterval', 'refreshSubscription', 'detachSubscription', 'attachSubscription', 'subscriptionUrl']) {
+  document.querySelector('.subscription-panel').hidden = !subscription;
+  $('proxyImportType').querySelector('[value="managed"]').disabled = Boolean(subscription);
+  for (const id of ['subscriptionInterval', 'refreshSubscription', 'detachSubscription']) {
     $(id).disabled = busy;
   }
   if (!subscription) return;
+  $('providerName').textContent = subscription.host;
+  $('subscriptionTitle').textContent = subscription.failed ? 'Ошибка обновления подписки' : 'Обновление и настройки подписки';
   $('subscriptionHost').textContent = `${subscription.host} · серверов: ${subscription.count}`;
   $('subscriptionInterval').value = String(subscription.interval);
   const date = value => new Date(value).toLocaleString();
@@ -1158,53 +1435,32 @@ async function updateSubscriptionView(status) {
   const saved = await window.obhod.loadProfile();
   if (saved.subscriptionRevision === config.subscriptionRevision) return;
   const editingManaged = config.subscriptionIds?.includes(editingTunnelId);
-  const selected = routingSaveDirty ? $('activeTunnel').value : saved.routing.activeTunnelId;
-  const group = routingSaveDirty
-    ? new Set([...document.querySelectorAll('#failoverTunnels input:checked')].map(input => input.value))
-    : null;
   config = { ...config, tunnels: saved.tunnels, subscriptionIds: saved.subscriptionIds,
     subscriptionRevision: saved.subscriptionRevision, routing: {
       ...config.routing, activeTunnelId: saved.routing.activeTunnelId, failoverEnabled: saved.routing.failoverEnabled,
       failoverTunnelIds: saved.routing.failoverTunnelIds
     } };
-  if (editingManaged) openTunnelEditor(saved.tunnels.find(item => item.id === editingTunnelId)?.id || saved.tunnels[0]?.id);
-  else renderTunnels();
-  if (group) {
-    if ([...$('activeTunnel').options].some(option => option.value === selected)) $('activeTunnel').value = selected;
-    for (const input of document.querySelectorAll('#failoverTunnels input')) input.checked = group.has(input.value);
-    updateFailoverSelectionCount();
+  if (editingManaged || (!editingTunnelId && !creatingTunnel)) {
+    if (saved.tunnels.some(item => item.id === editingTunnelId)) openTunnelEditor(editingTunnelId);
+    else showFirstServer();
   }
+  renderChangedServers();
+}
+
+function renderChangedServers() {
+  paintDashboard();
+  if (!routingSaveDirty) return renderAll();
+  // Keep the pending route and group while the list of available servers changes.
+  const selected = $('activeTunnel').value;
+  const group = new Set([...document.querySelectorAll('.auto-member:checked')].map(input => input.value));
+  renderTunnels();
+  renderSummary();
+  if ([...$('activeTunnel').options].some(option => option.value === selected)) $('activeTunnel').value = selected;
+  for (const input of document.querySelectorAll('.auto-member')) input.checked = group.has(input.value);
+  updateFailoverSelectionCount();
 }
 
 window.obhod.onSubscriptionEvent(status => guarded(() => updateSubscriptionView(status)));
-$('openSubscription').addEventListener('click', () => {
-  $('subscriptionError').hidden = true;
-  $('subscriptionDialog').showModal();
-});
-$('subscriptionDialog').addEventListener('close', () => { $('subscriptionUrl').value = ''; });
-$('subscriptionDialog').addEventListener('cancel', event => {
-  if ($('attachSubscription').disabled) event.preventDefault();
-});
-$('subscriptionForm').addEventListener('submit', async event => {
-  event.preventDefault();
-  const source = $('subscriptionUrl').value;
-  const button = $('attachSubscription');
-  if (button.disabled) return;
-  button.disabled = true;
-  const cancelButtons = $('subscriptionForm').querySelectorAll('[value="cancel"]');
-  for (const cancel of cancelButtons) cancel.disabled = true;
-  $('subscriptionError').hidden = true;
-  try {
-    await window.obhod.attachSubscription(source);
-    $('subscriptionDialog').close();
-  } catch (error) {
-    $('subscriptionError').textContent = cleanErrorMessage(error);
-    $('subscriptionError').hidden = false;
-  } finally {
-    button.disabled = false;
-    for (const cancel of cancelButtons) cancel.disabled = false;
-  }
-});
 $('refreshSubscription').addEventListener('click', () => guarded(() => window.obhod.refreshSubscription()));
 $('detachSubscription').addEventListener('click', () => guarded(() => window.obhod.detachSubscription()));
 $('subscriptionInterval').addEventListener('change', () => guarded(async () => {
@@ -1212,28 +1468,54 @@ $('subscriptionInterval').addEventListener('change', () => guarded(async () => {
   finally { renderSubscription(await window.obhod.subscriptionStatus()); }
 }));
 
+function importMode() {
+  const choice = $('proxyImportType').value;
+  const text = $('proxyUri').value.trim();
+  if (choice !== 'auto') return choice;
+  if (!text) return 'auto';
+  if (/[\r\n]/.test(text) || !text.includes('://')) return 'subscription';
+  if (/^https:\/\//i.test(text)) {
+    try {
+      const url = new URL(text);
+      if (url.username || url.password || (url.port && url.pathname === '/' && !url.search)) return 'connection';
+    } catch { return 'managed'; }
+    return $('subscriptionSettings').hidden ? 'managed' : 'subscription';
+  }
+  return 'connection';
+}
+
 function renderProxyImportType() {
-  const subscription = $('proxyImportType').value === 'subscription';
-  $('proxyUriLabel').textContent = subscription ? 'URL подписки или список подключений' : 'Ссылка подключения';
-  $('proxyUri').placeholder = subscription ? 'https://provider.example/subscription/…' : 'vless://…';
-  $('proxyImportHint').textContent = subscription
-    ? 'Вставьте URL V2Ray-подписки, список ссылок или Base64. Серверы будут добавлены отдельными подключениями; дубликаты будут пропущены. Для обновления списка повторите импорт.'
-    : 'SOCKS5, HTTP(S), VLESS, Shadowsocks, Trojan, Hysteria2, TUIC или AnyTLS.';
+  const mode = importMode();
+  const hints = {
+    auto: 'Подойдут ссылка на сервер, HTTPS-ссылка подписки, список ссылок или Base64.',
+    managed: 'Подписка V2Ray · Обход сохранит ссылку и будет обновлять серверы каждые 6 часов. Для HTTPS-прокси выберите «Отдельный сервер».',
+    subscription: (!$('subscriptionSettings').hidden ? 'Одна подписка уже подключена. ' : '') + 'Добавим серверы один раз, без обновлений. Повторы пропустим.',
+    connection: 'Добавим один сервер без обновлений. Если это подписка, выберите её в списке выше.'
+  };
+  $('proxyImportHint').textContent = hints[mode];
+  $('saveProxyUri').disabled = !$('proxyUri').value.trim();
+  $('saveProxyUri').textContent = { managed: 'Подключить подписку', subscription: 'Импортировать один раз', connection: 'Добавить сервер' }[mode] || 'Добавить';
   $('proxyImportError').hidden = true;
 }
+$('proxyUri').addEventListener('input', renderProxyImportType);
 $('proxyImportType').addEventListener('change', renderProxyImportType);
 $('importProxy').addEventListener('click', () => {
   proxyImportVersion += 1;
+  $('serverFilter').value = '';
+  $('countryFilter').value = '';
+  filterServers();
   $('proxyUri').value = '';
-  $('proxyImportType').value = 'connection';
+  $('proxyImportType').value = 'auto';
   $('proxyImportType').disabled = false;
   $('proxyUri').disabled = false;
   $('saveProxyUri').disabled = false;
   $('saveProxyUri').textContent = 'Импортировать';
   renderProxyImportType();
   $('proxyDialog').showModal();
+  $('proxyUri').focus();
 });
-$('proxyDialog').addEventListener('close', () => { proxyImportVersion += 1; });
+$('proxyDialog').addEventListener('close', () => { proxyImportVersion += 1; $('proxyUri').value = ''; });
+$('proxyDialog').addEventListener('cancel', event => { if ($('proxyUri').disabled) event.preventDefault(); });
 $('saveProxyUri').addEventListener('click', (event) => guarded(async () => {
   event.preventDefault();
   const version = proxyImportVersion;
@@ -1243,7 +1525,16 @@ $('saveProxyUri').addEventListener('click', (event) => guarded(async () => {
   $('proxyImportType').disabled = true; $('proxyUri').disabled = true;
   $('proxyImportError').hidden = true;
   try {
-    const subscription = $('proxyImportType').value === 'subscription';
+    if (importMode() === 'managed') {
+      await window.obhod.attachSubscription($('proxyUri').value.trim());
+      await updateSubscriptionView(await window.obhod.subscriptionStatus());
+      openTunnelEditor(config.subscriptionIds[0]);
+      $('proxyDialog').close();
+      toast('Подписка подключена · серверов: ' + config.subscriptionIds.length);
+      if (onboardingActive) showOnboardingStep(2);
+      return;
+    }
+    const subscription = importMode() === 'subscription';
     const result = subscription
       ? await window.obhod.importSubscription($('proxyUri').value, config.tunnels)
       : { tunnels: [await window.obhod.parseProxy($('proxyUri').value, 'Импортированное подключение')], duplicates: 0 };
@@ -1260,20 +1551,20 @@ $('saveProxyUri').addEventListener('click', (event) => guarded(async () => {
     if (!saved) return;
     config = saved;
     editingTunnelId = result.tunnels[0].id;
-    renderAll(); openTunnelEditor(editingTunnelId);
+    renderChangedServers(); openTunnelEditor(editingTunnelId);
     $('proxyDialog').close();
     toast(subscription ? `Добавлено подключений: ${result.tunnels.length}. Пропущено дубликатов: ${result.duplicates}.`
       : `${protocolTitle(result.tunnels[0].type)} импортирован`);
     if (onboardingActive) showOnboardingStep(2);
   } catch (error) {
     if (version === proxyImportVersion && $('proxyDialog').open) {
-      $('proxyImportError').textContent = cleanErrorMessage(error);
+      $('proxyImportError').textContent = cleanErrorMessage(error) + ' Проверьте, скопирована ли ссылка целиком, или измените способ добавления.';
       $('proxyImportError').hidden = false;
     }
     throw error;
   } finally {
     if (version === proxyImportVersion) {
-      button.disabled = false; button.textContent = 'Импортировать';
+      button.disabled = false; button.textContent = 'Повторить';
       $('proxyImportType').disabled = false; $('proxyUri').disabled = false;
     }
   }
@@ -1330,42 +1621,45 @@ $('addSelectedApplications').addEventListener('click', (event) => {
 });
 $('saveRouting').addEventListener('click', () => guarded(async () => {
   const button = $('saveRouting');
-  config.routing.activeTunnelId = $('activeTunnel').value || null;
-  config.routing.updateInterval = $('updateInterval').value;
-  config.routing.listenPort = Number($('listenPort').value);
-  config.routing.trafficMode = $('trafficMode').value;
-  config.routing.enableSystemProxy = config.routing.trafficMode === 'system-proxy';
-  config.routing.strictRoute = $('strictRoute').checked;
-  config.routing.enableDiagnostics = $('enableDiagnostics').checked;
-  config.routing.launchAtLogin = $('launchAtLogin').checked;
-  config.routing.startOnLaunch = $('startOnLaunch').checked;
-  config.routing.failoverEnabled = $('failoverEnabled').checked;
-  config.routing.failoverInterval = $('failoverInterval').value;
-  config.routing.failoverTolerance = Number($('failoverTolerance').value);
-  config.routing.failoverTunnelIds = [...document.querySelectorAll('#failoverTunnels input:checked')].map((input) => input.value);
-  if (config.routing.failoverEnabled && config.routing.failoverTunnelIds.length < 2) {
+  const candidate = structuredClone(config);
+  candidate.routing.activeTunnelId = $('activeTunnel').value || null;
+  candidate.routing.updateInterval = $('updateInterval').value;
+  candidate.routing.listenPort = Number($('listenPort').value);
+  candidate.routing.trafficMode = $('trafficMode').value;
+  candidate.routing.enableSystemProxy = candidate.routing.trafficMode === 'system-proxy';
+  candidate.routing.strictRoute = $('strictRoute').checked;
+  candidate.routing.enableDiagnostics = $('enableDiagnostics').checked;
+  candidate.routing.launchAtLogin = $('launchAtLogin').checked;
+  candidate.routing.startOnLaunch = $('startOnLaunch').checked;
+  candidate.routing.failoverEnabled = $('failoverEnabled').checked;
+  candidate.routing.failoverInterval = $('failoverInterval').value;
+  candidate.routing.failoverTolerance = Number($('failoverTolerance').value);
+  const checked = new Set([...document.querySelectorAll('.auto-member:checked')].map(input => input.value));
+  candidate.routing.failoverTunnelIds = config.tunnels.map(item => item.id).filter(id => checked.has(id));
+  if (candidate.routing.failoverEnabled && candidate.routing.failoverTunnelIds.length < 2) {
+    showRoutingSection('failover');
     throw new Error('Для автоматического переключения выберите минимум два подключения.');
   }
-  config.routing.testUrl = $('testUrl').value;
-  config.routing.dnsResolverEnabled = $('dnsResolverEnabled').checked;
-  config.routing.dnsProtocol = $('dnsProtocol').value;
-  config.routing.dnsServer = $('dnsServer').value.trim();
-  config.routing.dnsBootstrapServers = $('dnsBootstrap').value.split(/[\s,]+/).filter(Boolean);
-  config.routing.dnsPath = $('dnsPath').value.trim();
-  config.routing.dnsTtl = Number($('dnsTtl').value);
+  candidate.routing.testUrl = $('testUrl').value;
+  candidate.routing.dnsResolverEnabled = $('dnsResolverEnabled').checked;
+  candidate.routing.dnsProtocol = $('dnsProtocol').value;
+  candidate.routing.dnsServer = $('dnsServer').value.trim();
+  candidate.routing.dnsBootstrapServers = $('dnsBootstrap').value.split(/[\s,]+/).filter(Boolean);
+  candidate.routing.dnsPath = $('dnsPath').value.trim();
+  candidate.routing.dnsTtl = Number($('dnsTtl').value);
   applyingRules = running;
   button.disabled = true;
   button.textContent = applyingRules ? 'Применяем правила…' : 'Сохраняем…';
   if (applyingRules) setConnecting(true);
   try {
-    const result = await window.obhod.applyProfile(config);
+    const result = await window.obhod.applyProfile(candidate);
     config = result.profile;
     running = result.status.running;
     serviceStartedAt = result.status.startedAt || null;
     ruleStatus = result.status.ruleStatus || null;
     renderAll();
     setRoutingDirty(false);
-    toast(result.restarted ? 'Новые правила применены' : 'Маршрутизация сохранена');
+    toast(result.restarted ? 'Настройки применены' : 'Настройки сохранены');
     if (onboardingWaitingForRules) {
       onboardingWaitingForRules = false;
       showOnboardingStep(3);
@@ -1388,10 +1682,10 @@ $('cancelRouting').addEventListener('click', () => guarded(async () => {
   toast('Несохранённые изменения отменены');
 }));
 $('view-settings').addEventListener('input', (event) => {
-  if (!event.target.closest('#settings-tunnels, #settings-backup, #settings-app')) setRoutingDirty(true);
+  if (event.target.closest('#settings-failover') || !event.target.closest('#settings-tunnels, #settings-backup, #settings-app, #settings-core')) setRoutingDirty(true);
 });
 $('view-settings').addEventListener('change', (event) => {
-  if (!event.target.closest('#settings-tunnels, #settings-backup, #settings-app')) setRoutingDirty(true);
+  if (event.target.closest('#settings-failover') || !event.target.closest('#settings-tunnels, #settings-backup, #settings-app, #settings-core')) setRoutingDirty(true);
 });
 $('enableDiagnostics').addEventListener('change', () => guarded(async () => {
   const profile = await window.obhod.loadProfile();
@@ -1463,6 +1757,7 @@ $('saveRemoteList').addEventListener('click', (event) => {
 });
 $('powerButton').addEventListener('click', () => guarded(async () => {
   $('powerButton').disabled = true;
+  $('homeIssue').hidden = true;
   const starting = !running;
   if (starting) setConnecting(true);
   try {
@@ -1471,7 +1766,11 @@ $('powerButton').addEventListener('click', () => guarded(async () => {
     ruleStatus = status.ruleStatus || null;
     setRunning(status.running);
     renderSummary();
-        renderSubscription(await window.obhod.subscriptionStatus());
+    renderSubscription(await window.obhod.subscriptionStatus());
+  } catch (error) {
+    $('homeIssue').hidden = false;
+    $('homeIssue').querySelector('span').textContent = cleanErrorMessage(error);
+    throw error;
   }
   finally { setConnecting(false); $('powerButton').disabled = false; }
 }));
@@ -1496,15 +1795,23 @@ window.obhod.onEngineEvent((event) => {
 function showOnboardingStep(step) {
   onboardingActive = true;
   onboardingStep = step;
-  const titles = { 1: 'Добавьте подключение', 2: 'Выберите правила', 3: 'Проверьте и включите' };
+  const titles = { 1: 'Добавьте подключение', 2: 'Выберите правила', 3: 'Проверьте подключение' };
   $('onboardingTitle').textContent = titles[step];
   $('onboardingProgress').textContent = `Шаг ${step} из 3`;
   document.querySelectorAll('[data-onboarding-page]').forEach((page) => { page.hidden = Number(page.dataset.onboardingPage) !== step; });
   document.querySelectorAll('[data-onboarding-marker]').forEach((marker) => {
     const value = Number(marker.dataset.onboardingMarker);
+    marker.setAttribute('aria-current', value === step ? 'step' : 'false');
     marker.classList.toggle('active', value === step);
     marker.classList.toggle('complete', value < step);
   });
+  if (step === 3) {
+    const servers = config.tunnels.filter(t => !config.routing.failoverEnabled || config.routing.failoverTunnelIds.includes(t.id));
+    $('onboardingServer').replaceChildren(...servers.map(t => new Option(t.name, t.id)));
+    const preferred = editingTunnelId || config.routing.activeTunnelId;
+    if (servers.some(t => t.id === preferred)) $('onboardingServer').value = preferred;
+    resetOnboardingTest();
+  }
   if (step === 2) {
     const names = config.routing.presetIds.map((id) => presetCatalog[id]).filter(Boolean);
     $('onboardingPresetSummary').textContent = names.length ? names.join(' · ') : 'Готовые пресеты не выбраны.';
@@ -1516,6 +1823,22 @@ function showOnboardingStep(step) {
   }
   if (!$('onboardingDialog').open) $('onboardingDialog').showModal();
 }
+
+function setOnboardingReady(ready) {
+  $('onboardingTest').className = ready ? 'secondary' : 'primary';
+  $('onboardingStart').disabled = !ready;
+  $('onboardingStart').textContent = running ? 'Готово' : 'Включить сервис';
+}
+
+function resetOnboardingTest() {
+  $('onboardingRetry').hidden = true;
+  setOnboardingReady(false);
+  $('onboardingTestResult').className = 'test-result';
+  $('onboardingTestResult').textContent = 'Сначала проверьте доступ к сайтам через выбранный сервер.';
+}
+
+$('onboardingServer').addEventListener('change', resetOnboardingTest);
+$('onboardingRetry').addEventListener('click', () => showOnboardingStep(1));
 
 function restartOnboarding() {
   $('onboardingStart').disabled = true;
@@ -1533,8 +1856,8 @@ async function completeOnboarding() {
 
 function openOnboardingImport(action) {
   if (action === 'file') $('tunnelFile').click();
-  if (action === 'link') { $('onboardingDialog').close(); $('proxyUri').value = ''; $('proxyDialog').showModal(); }
-  if (action === 'manual') { $('onboardingDialog').close(); showView('settings'); showSettingsPane('tunnels'); openTunnelEditor(); }
+  if (action === 'link') { $('onboardingDialog').close(); $('importProxy').click(); }
+  if (action === 'manual') { $('onboardingDialog').close(); showView('settings'); showSettingsPane('tunnels'); openServerSheet(null); }
 }
 
 $('onboardingImportFile').addEventListener('click', () => openOnboardingImport('file'));
@@ -1546,34 +1869,44 @@ $('onboardingChoosePresets').addEventListener('click', () => {
   onboardingWaitingForRules = true;
   $('onboardingDialog').close();
   showView('settings'); showSettingsPane('routing');
-  showSettingsPane('routing');
-  document.querySelector('#presetGrid').scrollIntoView({ behavior: 'smooth', block: 'start' });
+  showRuleList('routing-presets');
+  setRoutingDirty(true);
 });
 $('onboardingTest').addEventListener('click', () => guarded(async () => {
-  const tunnel = activeTunnel();
-  if (!tunnel) throw new Error('Сначала добавьте и выберите подключение.');
+  const tunnel = config.tunnels.find(item => item.id === $('onboardingServer').value);
+  if (!tunnel) return showOnboardingStep(1);
+  resetOnboardingTest();
+  $('onboardingServer').disabled = true;
   const button = $('onboardingTest');
   button.disabled = true; button.textContent = 'Проверяем…';
   $('onboardingTestResult').className = 'test-result pending';
   $('onboardingTestResult').textContent = 'Проверяем защищённое соединение…';
   try {
     const result = await window.obhod.testTunnel(tunnel);
+    if (tunnel.id !== $('onboardingServer').value || !config.tunnels.some(item => item.id === tunnel.id)) return;
     $('onboardingTestResult').className = 'test-result success';
     $('onboardingTestResult').textContent = `${result.message} ${result.latency} мс`;
-    $('onboardingStart').disabled = false;
-    $('onboardingStart').textContent = 'Включить сервис';
+    setOnboardingReady(true);
   } catch (error) {
     $('onboardingTestResult').className = 'test-result error';
-    $('onboardingTestResult').textContent = error.message;
+    $('onboardingTestResult').textContent = cleanErrorMessage(error) + ($('onboardingServer').options.length > 1
+      ? ' Выберите другой сервер выше и повторите проверку.'
+      : ' Проверьте интернет или запросите у провайдера новую ссылку.');
+    $('onboardingRetry').hidden = false;
     throw error;
   } finally {
+    $('onboardingServer').disabled = false;
     button.disabled = false; button.textContent = 'Проверить подключение';
   }
 }));
 $('onboardingStart').addEventListener('click', () => guarded(async () => {
+  if (!running && !config.routing.failoverEnabled) config.routing.activeTunnelId = $('onboardingServer').value;
   await completeOnboarding();
+  renderAll();
+  showFirstServer();
   if (!running) $('powerButton').click();
 }));
+$('onboardingDialog').addEventListener('cancel', () => { onboardingActive = false; });
 $('onboardingSkip').addEventListener('click', () => guarded(() => completeOnboarding()));
 $('openOnboarding').addEventListener('click', restartOnboarding);
 
@@ -1639,9 +1972,9 @@ guarded(async () => {
   serviceStartedAt = status.startedAt || null;
   ruleStatus = status.ruleStatus || null;
   engineVersion = status.engineVersion || await window.obhod.engineVersion().catch(() => engineVersion);
-  renderAll(); setRoutingDirty(false); openTunnelEditor(config.tunnels[0]?.id || null);
+  renderAll(); setRoutingDirty(false); showFirstServer();
   if (running) updatePublicIp();
-  if (!config.routing.onboardingCompleted) showOnboardingStep(config.tunnels.length ? 2 : 1);
+  paintDashboard();
 });
 
 setInterval(updateRuntimeStats, 1000);

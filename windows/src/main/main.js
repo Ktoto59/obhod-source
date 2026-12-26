@@ -230,6 +230,10 @@ function createWindow() {
     maximizable: false,
     fullscreenable: false,
     title: 'Обход',
+    ...(process.platform === 'win32' ? {
+      titleBarStyle: 'hidden',
+      titleBarOverlay: { color: '#10131f', symbolColor: '#e6e8fa', height: 64 }
+    } : {}),
     icon: path.join(app.getAppPath(), 'windows', 'build', 'icon.png'),
     show: !smokeTest && !uiTest && !startHidden,
     backgroundColor: '#0d1117',
@@ -266,13 +270,21 @@ function createWindow() {
           const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
           await wait(300);
           const onboarding = document.getElementById('onboardingDialog');
-          const firstLaunch = onboarding.open && document.getElementById('onboardingProgress').textContent.includes('1 из 3');
+          const firstLaunch = !onboarding.open && !document.getElementById('welcome').hidden
+            && document.getElementById('startUrl').getBoundingClientRect().width > 0;
+          document.getElementById('startUrl').value = 'https://subscription.invalid/fixture-token';
+          document.getElementById('startLink').requestSubmit();
+          const welcomeImport = document.getElementById('proxyDialog').open
+            && !document.getElementById('startUrl').value && importMode() === 'managed';
+          document.getElementById('proxyDialog').close();
+          await wait(30);
+          showOnboardingStep(1);
           showOnboardingStep(2);
           const onboardingStepTwo = !document.querySelector('[data-onboarding-page="2"]').hidden
             && document.getElementById('onboardingPresetSummary').textContent.length > 0;
           showOnboardingStep(3);
           const onboardingFlow = onboardingStepTwo && !document.querySelector('[data-onboarding-page="3"]').hidden;
-          onboarding.close();
+          onboarding.close(); onboardingActive = false;
           const homeShell = document.querySelector('.app-shell');
           document.querySelector('[data-view="help"]').click();
           if (!document.getElementById('view-help').classList.contains('active')) throw new Error('Help did not open');
@@ -296,15 +308,25 @@ function createWindow() {
             && document.getElementById('settings-app').classList.contains('active')
             && document.querySelector('#settings-app h1').textContent === 'Обновления';
           const stickyTabs = getComputedStyle(document.querySelector('.settings-tabs')).position === 'sticky';
-          const settingsIcons = document.querySelectorAll('.settings-tab').length === 5
+          const settingsIcons = document.querySelectorAll('.settings-tab').length === 6
             && ![...document.querySelectorAll('.settings-tab')].some((item) => /^\d/.test(item.textContent.trim()));
           const nativeFrameLayout = !document.querySelector('.app-titlebar')
             && getComputedStyle(document.getElementById('view-home')).overflow === 'hidden'
             && !document.querySelector('.app-shell').classList.contains('home-active');
+          const positions = [];
+          for (const pane of ['network', 'dns', 'general', 'app']) {
+            showSettingsPane(pane);
+            const bounds = document.querySelector('.settings-tabs').getBoundingClientRect();
+            positions.push([bounds.x, bounds.y].join(','));
+          }
+          const stableTabs = new Set(positions).size === 1;
+          const overlay = navigator.windowControlsOverlay;
+          const captionClear = !overlay?.visible || document.querySelector('.sidebar-status').getBoundingClientRect().right
+            <= overlay.getTitlebarAreaRect().right;
           const routing = document.getElementById('settings-routing');
-          const basic = document.getElementById('settings-dns').contains(document.getElementById('trafficMode'))
+          const basic = document.getElementById('settings-network').contains(document.getElementById('trafficMode'))
             && !routing.querySelector('.routing-general').contains(document.getElementById('listenPort'));
-          const advanced = document.getElementById('settings-dns').contains(document.getElementById('listenPort'))
+          const advanced = document.getElementById('settings-network').contains(document.getElementById('listenPort'))
             && document.getElementById('settings-dns').contains(document.getElementById('dnsResolverEnabled'))
             && document.getElementById('settings-failover').contains(document.getElementById('failoverEnabled'));
           const protocolOptions = [...document.getElementById('tunnelType').options].map((item) => item.value);
@@ -415,16 +437,31 @@ function createWindow() {
             && document.documentElement.scrollHeight <= window.innerHeight + 1;
           document.querySelector('[data-view="settings"]').click();
           showSettingsPane('routing');
+          document.querySelector('[data-rules="site-lists"]').click();
+          const sitesVisible = !document.querySelector('.site-lists').hidden && document.querySelector('.routing-presets').hidden;
+          document.querySelector('[data-rules="application-rules-panel"]').click();
+          const ruleTabs = sitesVisible && !document.querySelector('.application-rules-panel').hidden
+            && document.querySelector('.site-lists').hidden;
+          document.querySelector('[data-rules="routing-presets"]').click();
           const saveBar = document.querySelector('.routing-save-bar');
           const stickySave = getComputedStyle(saveBar).position === 'fixed'
             && Boolean(document.getElementById('cancelRouting')) && Boolean(document.getElementById('saveRouting'));
           toast('Тестовая ошибка сохранения', true);
           const toastElement = document.getElementById('toast');
-          const toastRect = toastElement.getBoundingClientRect();
-          const saveRect = saveBar.getBoundingClientRect();
-          const toastPlacement = toastRect.bottom < saveRect.top && toastRect.top >= 0
+          const toastFits = () => {
+            const rect = toastElement.getBoundingClientRect();
+            const header = document.querySelector('.sidebar').getBoundingClientRect();
+            return rect.top >= Math.max(header.bottom, overlay?.getTitlebarAreaRect().bottom || 0)
+              && rect.bottom < saveBar.getBoundingClientRect().top
+              && rect.left >= 0 && rect.right <= innerWidth
+              && toastElement.scrollWidth <= toastElement.clientWidth;
+          };
+          const shortToast = toastFits() && toastElement.getAttribute('aria-live') === 'assertive';
+          toast('Длинное сообщение ' + 'x'.repeat(450));
+          await wait(230);
+          const toastPlacement = shortToast && toastFits()
             && Number(getComputedStyle(toastElement).zIndex) > Number(getComputedStyle(saveBar).zIndex)
-            && toastElement.getAttribute('aria-live') === 'assertive';
+            && toastElement.getAttribute('aria-live') === 'polite';
           const compactPresets = getComputedStyle(document.querySelector('.routing-presets .preset small')).display === 'none'
             && document.querySelectorAll('.routing-presets .preset').length > 4;
           config.tunnels.push({ id: 'ui-existing', name: 'Тестовое подключение', type: 'wireguard' });
@@ -465,12 +502,38 @@ function createWindow() {
           const beforeSubscription = await window.obhod.loadProfile();
           config = structuredClone(beforeSubscription);
           config.tunnels = []; config.routing.failoverTunnelIds = []; renderAll();
+          showFirstServer();
+          const emptyConnections = document.getElementById('tunnelEditor').hidden
+            && !document.getElementById('tunnelEmpty').hidden && document.getElementById('failoverEnabled').disabled;
           const emptySelectAll = document.getElementById('failoverSelectAll').disabled;
           config.tunnels = Array.from({ length: 50 }, (_, index) => ({
             id: 'group-' + index, type: 'socks5', name: 'Сервер ' + index + ' — Очень длинное название подключения '.repeat(3),
             server: '192.0.2.10', serverPort: 1080
           }));
           config.routing.activeTunnelId = config.tunnels[0].id;
+          config.routing.failoverEnabled = false;
+          renderAll(); showSettingsPane('tunnels');
+          document.getElementById('failoverEnabled').click();
+          const query = document.getElementById('serverFilter');
+          query.value = 'Сервер 48';
+          query.dispatchEvent(new Event('input'));
+          const filtered = document.querySelectorAll('.server-row:not([hidden])');
+          const serverSearch = filtered.length === 1 && filtered[0].textContent.includes('Сервер 48');
+          filtered[0].querySelector('.inspect').click();
+          const serverSheet = document.getElementById('editorSheet').open && editingTunnelId === 'group-48';
+          document.getElementById('closeEditor').click();
+          await wait(30);
+          query.value = '';
+          query.dispatchEvent(new Event('input'));
+          const automaticGroup = document.querySelectorAll('#failoverTunnels input:checked').length === 50
+            && !document.querySelector('.routing-save-bar').hidden;
+          showOnboardingStep(3);
+          const picker = document.getElementById('onboardingServer');
+          document.getElementById('onboardingStart').disabled = false;
+          picker.selectedIndex = 1;
+          picker.dispatchEvent(new Event('change'));
+          const retryServer = picker.options.length === 50 && document.getElementById('onboardingStart').disabled;
+          onboarding.close();
           config.routing.failoverEnabled = true;
           config.routing.failoverTunnelIds = config.tunnels.slice(0, 2).map((tunnel) => tunnel.id);
           renderAll(); showView('settings'); showSettingsPane('failover'); setRoutingDirty(false);
@@ -490,6 +553,22 @@ function createWindow() {
           document.querySelector('#failoverTunnels input').click();
           const failoverSelectAll = emptySelectAll && partialSelection && selectedAll && clearedAll && individualSelection
             && selectAll.indeterminate && document.querySelectorAll('#failoverTunnels input:checked').length === 49;
+          config.subscriptionIds = config.tunnels.slice(0, 48).map(t => t.id);
+          config.tunnels.slice(0,48).forEach((item,index) => {
+            item.name = (index % 2 ? '🇳🇱 ' : 'AE ') + item.name;
+          });
+          renderAll();
+          const countries = document.getElementById('countryFilter');
+          countries.value = 'Нидерланды';
+          countries.dispatchEvent(new Event('change'));
+          const filteredCountries = document.querySelectorAll('.server-row:not([hidden])').length === 24
+            && document.querySelectorAll('#managedServers .country-group').length === 2
+            && document.getElementById('personalServers').hidden;
+          selectAll.click();
+          const countrySelection = filteredCountries && document.querySelectorAll('.auto-member:checked').length === 25
+            && document.querySelector('.auto-member[value="group-0"]').checked;
+          countries.value = '';
+          countries.dispatchEvent(new Event('change'));
           config.routing.failoverTunnelIds = config.tunnels.map((tunnel) => tunnel.id);
           renderAll(); showSettingsPane('routing');
           await wait(30);
@@ -507,9 +586,10 @@ function createWindow() {
           const subscriptionUri = 'vless://11111111-1111-4111-8111-111111111111@192.0.2.10:443?security=tls&sni=example.com#Subscription';
           const waitForSubscription = async (condition) => { const deadline = Date.now() + 10000; while (!condition()) { if (Date.now() > deadline) throw new Error('Subscription UI timed out'); await wait(30); } };
           document.getElementById('importProxy').click();
-          document.getElementById('proxyImportType').value = 'subscription';
-          document.getElementById('proxyImportType').dispatchEvent(new Event('change'));
+          document.getElementById('proxyUri').value = subscriptionUri;
+          const singleLink = importMode() === 'connection';
           document.getElementById('proxyUri').value = [subscriptionUri, subscriptionUri].join(String.fromCharCode(10));
+          document.getElementById('proxyUri').dispatchEvent(new Event('input'));
           document.getElementById('saveProxyUri').click();
           await waitForSubscription(() => !document.getElementById('proxyDialog').open);
           const afterSubscription = await window.obhod.loadProfile();
@@ -521,6 +601,7 @@ function createWindow() {
           document.getElementById('proxyImportType').value = 'subscription';
           document.getElementById('proxyImportType').dispatchEvent(new Event('change'));
           document.getElementById('proxyUri').value = subscriptionUri;
+          document.getElementById('proxyUri').dispatchEvent(new Event('input'));
           document.getElementById('saveProxyUri').click();
           await waitForSubscription(() => !document.getElementById('proxyImportError').hidden);
           const subscriptionImport = subscriptionAdded && activePreserved
@@ -529,10 +610,13 @@ function createWindow() {
           document.getElementById('proxyDialog').close();
           config = await window.obhod.saveProfile(beforeSubscription); renderAll();
           showSettingsPane('tunnels');
-          document.getElementById('openSubscription').click();
-          document.getElementById('subscriptionUrl').value = 'https://subscription.invalid/fixture-token';
-          document.getElementById('subscriptionForm').requestSubmit();
-          await waitForSubscription(() => !document.getElementById('subscriptionDialog').open && config.subscriptionIds.length === 1);
+          document.getElementById('importProxy').click();
+          document.getElementById('proxyUri').value = 'https://subscription.invalid/fixture-token';
+          document.getElementById('proxyUri').dispatchEvent(new Event('input'));
+          document.getElementById('saveProxyUri').click();
+          await waitForSubscription(() => !document.getElementById('proxyDialog').open && config.subscriptionIds.length === 1);
+          const groupedServers = document.querySelector('#tunnelCards .source-heading')?.textContent.includes('Из подписки')
+            && !document.querySelector('.subscription-panel').hidden;
           const initial = await window.obhod.loadProfile();
           const interval = document.getElementById('subscriptionInterval');
           interval.value = '0';
@@ -543,7 +627,7 @@ function createWindow() {
           await waitForSubscription(() => config.subscriptionRevision !== initial.subscriptionRevision);
           const refreshed = await window.obhod.loadProfile();
           document.getElementById('detachSubscription').click();
-          await waitForSubscription(() => !config.subscriptionIds.length && !document.getElementById('openSubscription').hidden);
+          await waitForSubscription(() => !config.subscriptionIds.length && document.querySelector('.subscription-panel').hidden);
           const managedSubscription = manual && refreshed.subscriptionIds[0] === initial.subscriptionIds[0]
             && refreshed.tunnels.at(-1).server === '192.0.2.12'
             && (await window.obhod.loadProfile()).tunnels.at(-1).id === refreshed.subscriptionIds[0];
@@ -580,7 +664,7 @@ function createWindow() {
           if ((await window.obhod.loadProfile()).tunnels[0].password !== 'backup-secret') throw new Error('Import did not restore credentials');
           showView('home');
           if (document.documentElement.scrollHeight > window.innerHeight + 1) throw new Error('Home scrolls after import');
-          return { firstLaunch, onboardingFlow, fullWindowBackground, navigation, stickyTabs, settingsIcons, nativeFrameLayout, creationMode, editingMode, basic, advanced, proxyModeFields, tunModeFields, stageOneProtocols: stageOneProtocols && awgFields, applicationRules, applicationPicker, modalScrollLock, fieldErrors, requiredTunnelFields, diagnostics, journalLayout, stickySave, toastPlacement, compactPresets, repeatOnboarding, activeBackground, stoppedBackground, updateError, subscriptionImport, managedSubscription, failoverSelectAll, failoverSummaryLayout };
+          return { stableTabs, captionClear, countrySelection, welcomeImport, ruleTabs, serverSearch, serverSheet, emptyConnections, automaticGroup, retryServer, singleLink, groupedServers, firstLaunch, onboardingFlow, fullWindowBackground, navigation, stickyTabs, settingsIcons, nativeFrameLayout, creationMode, editingMode, basic, advanced, proxyModeFields, tunModeFields, stageOneProtocols: stageOneProtocols && awgFields, applicationRules, applicationPicker, modalScrollLock, fieldErrors, requiredTunnelFields, diagnostics, journalLayout, stickySave, toastPlacement, compactPresets, repeatOnboarding, activeBackground, stoppedBackground, updateError, subscriptionImport, managedSubscription, failoverSelectAll, failoverSummaryLayout };
         })().catch((error) => ({ __error: error.stack || error.message }))`);
         if (result.__error) throw new Error(result.__error);
         const failed = Object.entries(result).filter(([, value]) => !value).map(([key]) => key);
@@ -738,6 +822,23 @@ app.whenReady().then(async () => {
   ipcMain.on('network:status-changed', (_event, online) => recovery.handleNetworkChange(online));
   ipcMain.handle('engine:connection-info', (_event, profile) => service.connectionInfo(profile));
   ipcMain.handle('network:public-ip', () => getPublicIp());
+  ipcMain.handle('core:select', async (_event, reset) => {
+    if (reset === true) return service.selectCore(null);
+    if (service.isRunning()) throw new Error('Сначала отключите сервис.');
+    const result = await dialog.showOpenDialog(mainWindow, {
+      title: 'Выберите совместимую сборку sing-box', properties: ['openFile'],
+      filters: [{ name: 'sing-box', extensions: ['exe'] }]
+    });
+    if (result.canceled) return null;
+    const file = result.filePaths[0];
+    if (!/^[a-z]:\\.*\.exe$/i.test(file)) throw new Error('Выберите локальный файл .exe.');
+    const decision = await dialog.showMessageBox(mainWindow, {
+      type: 'warning', title: 'Выбор ядра', message: 'Запустить выбранную программу?',
+      detail: file + '\n\nПрограмма получит права Обхода и доступ к ключам подключений. Продолжайте, только если доверяете источнику файла.',
+      buttons: ['Отмена', 'Проверить и использовать'], defaultId: 0, cancelId: 0
+    });
+    return decision.response === 1 ? service.selectCore(file, store.load()) : null;
+  });
   ipcMain.handle('diagnostics:engine-version', () => service.versionInfo());
   ipcMain.handle('dns:test', (_event, settings) => testDnsLatency(settings));
   ipcMain.handle('tunnel:parse', (_event, text, name) => parseWireGuardConfig(text, name));

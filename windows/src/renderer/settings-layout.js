@@ -9,13 +9,10 @@
     <button class="nav-item" data-view="settings" data-pane="general"><span>⚙</span>Настройки</button>
     <button class="nav-item" data-view="help"><span>?</span>Помощь</button>`;
   document.querySelector('.brand small').textContent = 'Выборочное подключение';
-  document.querySelector('.home-next-actions').remove();
-  $('openQuickHelp').remove();
-  document.querySelector('#view-home header p:last-child').textContent = 'Состояние подключения';
   document.querySelector('#view-settings > header').remove();
   const tabs = document.querySelector('.settings-tabs');
   tabs.hidden = true;
-  tabs.innerHTML = [ ['general', 'Основные'], ['failover', 'Автовыбор'], ['dns', 'Сеть'], ['backup', 'Перенос настроек'], ['app', 'Обновления'] ]
+  tabs.innerHTML = [ ['general', 'Основные'], ['network', 'Сеть'], ['dns', 'DNS'], ['core', 'Ядро'], ['backup', 'Перенос настроек'], ['app', 'Обновления'] ]
     .map(([id, title]) => `<button class="settings-tab" data-settings-pane="${id}">${title}</button>`).join('');
   const pane = (id, title, description) => {
     const element = document.createElement('div');
@@ -25,8 +22,10 @@
     return element;
   };
   const general = pane('general', 'Основные настройки', 'Запуск приложения и поведение подключения');
-  const failover = pane('failover', 'Автоматический выбор', 'Обход сможет переключиться на другое подключение, если текущее недоступно');
-  const network = pane('dns', 'Настройки сети', 'Меняйте эти параметры, только если стандартное подключение не подходит');
+  const dns = pane('dns', 'DNS', 'Выберите, кто будет находить адреса сайтов для вашего подключения');
+  const core = pane('core', 'Ядро sing-box', 'Ядро отвечает за соединение с сервером и поддержку протоколов.');
+  core.insertAdjacentHTML('beforeend', '<section class="panel"><h2 id="coreSource">Встроенное ядро</h2><p id="coreVersion" role="status"></p><p>Для обычной работы оставьте встроенную версию. Другую сборку можно выбрать на время работы приложения. Перед сменой отключите сервис.</p><div class="header-actions"><button class="secondary" id="pickCore">Выбрать sing-box.exe</button><button class="secondary" id="resetCore" hidden>Вернуть встроенное</button></div></section>');
+  const network = pane('network', 'Настройки сети', 'Меняйте эти параметры, только если стандартное подключение не подходит');
   pane('backup', 'Перенос настроек', 'Сохраните копию или перенесите Обход на другой компьютер');
   const servicePanel = document.querySelector('[data-routing-section="service"] .panel');
   general.append(servicePanel);
@@ -40,10 +39,19 @@
   // List refresh belongs with rules, verbose logging belongs with support.
   const refresh = $('updateInterval').closest('label');
   document.querySelector('[data-routing-section="lists"]').append(refresh);
-  failover.append(document.querySelector('.failover-panel'));
-  network.append(document.querySelector('.dns-resolver-panel'));
+  const auto = document.querySelector('.failover-panel');
+  auto.id = 'settings-failover';
+  document.querySelector('.tunnel-layout').before(auto);
+  auto.querySelector('.panel-title').remove();
+  const toggle = $('failoverEnabled').closest('label');
+  toggle.querySelector('b').textContent = 'Автовыбор сервера';
+  $('failoverEnabled').setAttribute('role', 'switch');
+  auto.prepend(toggle);
+  const group = auto.querySelector('.form-grid');
+  auto.append(auto.querySelector('.failover-group-actions'));
+  dns.append(document.querySelector('.dns-resolver-panel'));
   const lists = document.querySelector('[data-routing-section="lists"]');
-  lists.className = 'site-lists';
+  lists.className = 'site-lists'; lists.hidden = true;
   $('settings-routing').append(lists);
   const policy = document.querySelector('.failure-policy');
   const help = document.createElement('section'); help.className = 'view'; help.id = 'view-help';
@@ -52,7 +60,7 @@
     <section class="panel"><h2>Нужна проверка подключения?</h2><p>Проверьте подключение на странице «Подключения». Если проблема повторяется, откройте журнал и сохраните отчёт для поддержки.</p><button id="openJournal" class="secondary">Открыть журнал</button><div id="helpLogSettings"></div></section>`;
   document.querySelector('main').append(help);
   $('helpGuide').append(document.querySelector('.quick-help-steps'));
-  $('helpGuide').querySelectorAll('li')[2].querySelector('p').textContent = 'Откройте «Сайты и приложения». Выберите нужные сервисы из готовых наборов или нажмите «Добавить сайт» в своих списках. Можно вставить адрес страницы целиком. Нажмите «Сохранить», чтобы применить выбор.';
+  $('helpGuide').querySelectorAll('li')[2].querySelector('p').textContent = 'Откройте «Правила». Выберите сервисы из готовых наборов или нажмите «Добавить сайт» в разделе «Свои сайты». Можно вставить адрес страницы целиком. Нажмите «Сохранить», чтобы применить выбор.';
   $('addLocalList').textContent = '+ Добавить сайт';
   $('helpLogSettings').append($('enableDiagnostics').closest('label'));
   help.append(document.querySelector('.setup-guide-panel'));
@@ -68,8 +76,16 @@
     parent.append(section);
   };
   details(document.querySelector('.dns-resolver-panel'), 'Дополнительные параметры DNS', ['dnsProtocol', 'dnsServer', 'dnsBootstrap', 'dnsPath', 'dnsTtl']);
-  details(document.querySelector('.failover-panel'), 'Частота проверок и чувствительность', ['failoverInterval', 'failoverTolerance', 'testUrl']);
-  document.querySelector('.failover-explainer').remove();
+  details(auto, 'Настройки проверок', ['failoverInterval', 'failoverTolerance', 'testUrl']);
+  group.remove();
+  const actions = $('serverActions');
+  actions.append($('testTunnel'));
+  actions.after($('tunnelTestResult'));
+  const fields = document.createElement('details');
+  fields.id = 'serverDetails';
+  fields.innerHTML = '<summary>Параметры подключения</summary>';
+  $('tunnelEditorFields').before(fields);
+  fields.append($('tunnelEditorFields'), document.querySelector('.tunnel-actions'));
   document.querySelector('.routing-presets h2').textContent = 'Популярные сайты и сервисы';
   document.querySelector('.application-rules-panel h2').textContent = 'Правила для программ';
   document.querySelector('.application-rules-panel .panel-title p:last-child').textContent = 'Выберите программы, которые должны подключаться через Обход';

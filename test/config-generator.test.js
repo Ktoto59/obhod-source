@@ -418,6 +418,23 @@ test('includes Hysteria2, TUIC and AnyTLS in automatic failover groups', () => {
   ]);
 });
 
+test('Windows offers all OpenWrt failover intervals and passes each one to sing-box', () => {
+  const html = fs.readFileSync(path.join(__dirname, '../windows/src/renderer/index.html'), 'utf8');
+  const options = html.match(/<select id="failoverInterval">([\s\S]*?)<\/select>/)[1];
+  const intervals = Array.from(options.matchAll(/<option value="([^"]+)"/g), match => match[1]);
+  assert.deepEqual(intervals, ['10s', '15s', '30s', '1m', '3m', '5m', '10m', '15m']);
+  const input = structuredClone(appConfig);
+  input.tunnels.push(awgTunnel);
+  input.routing.failoverEnabled = true;
+  input.routing.failoverTunnelIds = ['wg-main', 'awg-main'];
+  for (const interval of intervals) {
+    input.routing.failoverInterval = interval;
+    const profile = validateConfig(input);
+    assert.equal(profile.routing.failoverInterval, interval);
+    assert.equal(generateConfig(profile).outbounds.find(item => item.type === 'urltest').interval, interval);
+  }
+});
+
 test('generates an automatic failover group across WireGuard, AmneziaWG and VLESS', () => {
   const input = structuredClone(appConfig);
   input.tunnels.push(awgTunnel);

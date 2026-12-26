@@ -1,5 +1,6 @@
 const fs = require('node:fs');
 const path = require('node:path');
+const { createHash } = require('node:crypto');
 const os = require('node:os');
 const net = require('node:net');
 const http = require('node:http');
@@ -259,7 +260,44 @@ class SingBoxService {
     });
   }
 
+  async binaryHash(file) {
+    const hash = createHash('sha256');
+    for await (const chunk of fs.createReadStream(file)) hash.update(chunk);
+    return hash.digest('hex');
+  }
+
+  async selectCore(file, profile) {
+    if (this.isRunning() || this.switchingCore) throw new Error('Сначала остановите сервис и дождитесь завершения операций.');
+    this.switchingCore = true;
+    try {
+      const binary = file || await this.bundledBinary();
+      const hash = file && await this.binaryHash(binary);
+      const { stdout } = await execFileAsync(binary, ['version'], { windowsHide: true, timeout: 10000 });
+      const version = stdout.match(/^sing-box version [^\r\n]+/im)?.[0];
+      if (!version) throw new Error('Не удалось определить версию sing-box.');
+      if (file && profile.tunnels.length) await this.checkProfile(profile, binary);
+      if (this.isRunning()) throw new Error('Сервис уже запущен.');
+      this.customCore = file ? { binary, hash } : null;
+      this.engineVersion = version;
+      return { version, custom: Boolean(file) };
+    } catch {
+      throw new Error('Не удалось проверить ядро. Проверьте версию sing-box, поддержку протоколов и доступность списков. Выбор не изменён.');
+    } finally {
+      this.switchingCore = false;
+    }
+  }
+
   async findBinary() {
+    if (this.switchingCore) throw new Error('Дождитесь проверки ядра.');
+    const core = this.customCore;
+    if (!core) return this.bundledBinary();
+    if (await this.binaryHash(core.binary).catch(() => '') !== core.hash) {
+      throw new Error('Файл ядра изменён или удалён. Выберите его заново в настройках ядра.');
+    }
+    return core.binary;
+  }
+
+  async bundledBinary() {
     const candidates = [
       path.join(this.resourcesPath, 'runtime', 'sing-box.exe'),
       path.join(this.appPath, 'windows', 'runtime', 'sing-box.exe'),
@@ -333,6 +371,8 @@ class SingBoxService {
       this.startedAt = null;
       this.controllerPort = null;
       await this.proxy.restore().catch(() => {});
+      // stop() reports the final status. Windows may return null for a killed child.
+      if (!unexpectedExit) return;
       if (code && code !== 0) this.lastError = `Ядро завершилось с кодом ${code}`;
       this.emit(code === 0 ? 'status' : 'error', this.lastError || 'Ядро остановлено', { unexpectedExit });
     });
@@ -386,10 +426,10 @@ class SingBoxService {
     }
   }
 
-  async checkProfile(profile) {
+  async checkProfile(profile, candidate) {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'obhod-import-check-'));
     try {
-      const binary = await this.findBinary();
+      const binary = candidate || await this.findBinary();
       const prepared = await this.ruleSets.prepare(profile);
       const file = path.join(directory, 'config.json');
       fs.writeFileSync(file, stringifyConfig(prepared, false), { mode: 0o600 });
