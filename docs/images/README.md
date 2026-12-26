@@ -2,7 +2,7 @@
 
 [← Документация проекта](../../README.md)
 
-PNG сняты с интерфейсов Windows 0.18.1 и OpenWrt 0.1.20-r13 с LuCI r12.
+PNG сняты с интерфейсов Windows 0.19.0 и OpenWrt 0.1.20-r13 с LuCI r12.
 Вместо пользовательского профиля используются три демонстрационных сервера
 из зарезервированных диапазонов 192.0.2.0/24, 198.51.100.0/24 и 203.0.113.0/24,
 домены example.com/example.org/example.net и вымышленные показатели состояния.
@@ -10,11 +10,11 @@ PNG сняты с интерфейсов Windows 0.18.1 и OpenWrt 0.1.20-r13 с
 
 ## Как обновить скриншоты
 
-Откройте [исходники Windows 0.18.1](https://github.com/Ktoto59/obhod-source/tree/release/windows-0.18.1).
+Откройте [исходники Windows 0.19.0](https://github.com/Ktoto59/obhod-source/tree/release/windows-0.19.0).
 Из корня этой ветки, после `npm ci`:
 
 ```sh
-npx electron scripts/capture-doc-screenshots.js
+npx electron scripts/capture-doc-screenshots.js --windows-only
 ```
 
 Для OpenWrt нужны файлы штатного LuCI в `.tmp/openwrt-tools/`:
