@@ -1,4 +1,4 @@
-# Обход
+# <img src="windows/assets/obhod-icon.svg" width="36" height="36" align="absmiddle" alt=""> Обход
 
 **Выборочная маршрутизация для Windows и OpenWrt.** Обход направляет выбранные
 сайты, подсети и, на Windows, программы через ваши подключения. Остальной трафик

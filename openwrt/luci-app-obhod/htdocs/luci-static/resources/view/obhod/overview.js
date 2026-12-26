@@ -447,7 +447,7 @@ return view.extend({
       this.cancelButton,this.saveButton,this.applyButton])]);
     this.breadcrumb=E('span');this.pageTitle=E('h2',{'class':'ob-page-title'});this.pageIntro=E('p',{'class':'ob-page-intro'});
     this.root = E('div', { 'class': 'cbi-map obhod-app' }, [E('link', { rel: 'stylesheet', href: L.resource('obhod/overview.css') }),
-      E('header', { 'class': 'ob-header' }, [E('div', { 'class': 'ob-brand' }, [E('span', { 'class': 'ob-mark', 'aria-hidden': 'true' }, routeIcon()),
+      E('header', { 'class': 'ob-header' }, [E('div', { 'class': 'ob-brand' }, [E('img', { 'class': 'ob-mark', src: L.resource('obhod/obhod-icon.svg'), alt: '' }),
         E('div', {}, [E('strong', {'class':'ob-brand-title'}, 'Обход'), E('p', { 'class': 'ob-help' }, 'OpenWrt · Панель управления')])]),
         E('div', { 'class': 'ob-header-status' }, [this.routeDetail,this.state,this.restartButton,this.serviceButton])]),
       E('div',{'class':'ob-page-top'},[E('div',{},[E('p',{'class':'ob-eyebrow'},['Обход / ',this.breadcrumb]),this.pageTitle,this.pageIntro]),this.statusDetail]),

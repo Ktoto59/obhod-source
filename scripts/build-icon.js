@@ -6,6 +6,7 @@ async function main() {
   const source = path.join(__dirname, '..', 'windows', 'assets', 'obhod-icon.svg');
   const output = path.join(__dirname, '..', 'windows', 'build');
   fs.mkdirSync(output, { recursive: true });
+  fs.copyFileSync(source, path.join(__dirname, '..', 'openwrt/luci-app-obhod/htdocs/luci-static/resources/obhod/obhod-icon.svg'));
   const sizes = [16, 24, 32, 48, 64, 128, 256, 512];
   await Promise.all(sizes.map((size) => sharp(source)
     .resize(size, size, { fit: 'contain' })

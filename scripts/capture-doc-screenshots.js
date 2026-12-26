@@ -121,7 +121,9 @@ async function openwrt() {
     }};
     const view={extend:v=>v},fs={read:async file=>file.endsWith('settings.json')?JSON.stringify(saved):''};
     const ui={createHandlerFn:(owner,fn)=>(...args)=>fn.apply(owner,args),addNotification:()=>{},showModal:()=>{},hideModal:()=>{}};
-    const pageL={resource:()=> 'data:text/css;base64,${Buffer.from(css).toString('base64')}'};
+    const pageL={resource: name => name === 'obhod/obhod-icon.svg'
+        ? 'data:image/svg+xml;base64,${fs.readFileSync(path.join(root, 'openwrt/luci-app-obhod/htdocs/luci-static/resources/obhod/obhod-icon.svg')).toString('base64')}'
+        : 'data:text/css;base64,${Buffer.from(css).toString('base64')}'};
     const page=new Function('view','rpc','fs','ui','poll','core','E','L',${JSON.stringify(source)})(view,rpc,fs,ui,{add:()=>{}},core,(...args)=>dom.create(...args),pageL);
     document.getElementById('page').appendChild(page.render(await page.load()));window.obhodPage=page;
     await new Promise(r=>{const l=page.root.querySelector('link');if(l.sheet)r();else l.onload=r;});

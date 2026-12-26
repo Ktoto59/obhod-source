@@ -31,7 +31,9 @@ app.whenReady().then(async () => {
     const result = await window.webContents.executeJavaScript(`(async () => {
       const assert = (value, message) => { if (!value) throw new Error(message); };
       let core, nativeLoader = false, nativeDOM = null;
-      const pageL = {resource:()=> 'data:text/css;base64,${Buffer.from(css).toString('base64')}'};
+      const pageL = {resource: name => name === 'obhod/obhod-icon.svg'
+        ? 'data:image/svg+xml;base64,${fs.readFileSync(path.join(root, 'openwrt/luci-app-obhod/htdocs/luci-static/resources/obhod/obhod-icon.svg')).toString('base64')}'
+        : 'data:text/css;base64,${Buffer.from(css).toString('base64')}'};
       const coreSource = ${JSON.stringify(buildCore())};
       const luciRuntime = ${JSON.stringify(luciRuntime)};
       if (luciRuntime) {
