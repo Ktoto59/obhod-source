@@ -175,7 +175,7 @@ case "$3" in
 esac
 """)
                 self.write('bin/uclient-fetch', f"""#!/bin/sh
-[ "$4" = -O ] && [ "$6" = "https://github.com/Ktoto59/obhod-releases/releases/download/openwrt-v0.1.22/{row[3]}" ] || exit 1
+[ "$4" = -O ] && [ "$6" = "https://github.com/Ktoto59/obhod-releases/releases/download/openwrt-v0.1.23/{row[3]}" ] || exit 1
 cp /tmp/{row[3]} "$5"
 """)
                 command_file = self.lab/'tmp/procd'

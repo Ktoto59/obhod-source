@@ -17,7 +17,7 @@
 | Правила | Домены, подсети, программы, готовые наборы | Домены, подсети, готовые наборы |
 | Подключения | WireGuard, AmneziaWG и прокси-протоколы | WireGuard и прокси-протоколы; состав зависит от ядра |
 | Начать | **[Установка и руководство Windows](windows/README.md)** | **[Установка и руководство OpenWrt](openwrt/README.md)** |
-| Скачать | [Установщик Windows](https://github.com/Ktoto59/obhod-releases/releases/tag/v0.20.0) | [Комплект OpenWrt](https://github.com/Ktoto59/obhod-releases/releases/tag/openwrt-v0.1.22) |
+| Скачать | [Установщик Windows](https://github.com/Ktoto59/obhod-releases/releases/tag/v0.20.1) | [Комплект OpenWrt](https://github.com/Ktoto59/obhod-releases/releases/tag/openwrt-v0.1.23) |
 
 Обход использует **ваши** серверы: получите файл `.conf`, ссылку подключения
 или V2Ray-подписку у своего провайдера либо администратора. Готовые аккаунты,
@@ -52,7 +52,7 @@ flowchart TB
 ## Windows: от установки до первого подключения
 
 1. Скачайте `Obhod-Setup-<версия>.exe` со страницы
-   [релизов Windows](https://github.com/Ktoto59/obhod-releases/releases/tag/v0.20.0) и установите приложение.
+   [релизов Windows](https://github.com/Ktoto59/obhod-releases/releases/tag/v0.20.1) и установите приложение.
 2. Вставьте ссылку на главной и нажмите **Далее**. Обход распознает сервер или подписку V2Ray. Для WireGuard и AmneziaWG выберите **Из файла .conf**.
 3. В **Правилах** выберите готовые наборы, добавьте свои сайты или приложения и сохраните изменения.
 4. Нажмите **Подключиться** на главной и откройте выбранный сайт.

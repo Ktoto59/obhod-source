@@ -22,7 +22,7 @@ select_native_package() {
 		die 'Для этой архитектуры и сборки нет пакета Native. Выберите полное ядро или sing-box.'
 	read -r native_asset native_hash native_bytes native_installed_bytes native_exe_hash < "$work/native-selection"
 	case "$manager:$native_asset" in apk:*.apk|opkg:*.ipk) ;; *) die 'Неверный формат пакета Native.' ;; esac
-	native_url="https://github.com/Ktoto59/obhod-releases/releases/download/openwrt-v0.1.22/$native_asset"
+	native_url="https://github.com/Ktoto59/obhod-releases/releases/download/openwrt-v0.1.23/$native_asset"
 	printf 'Obhod Native · %s · %s\n' "$compat_arch" "$native_profile"
 }
 

@@ -26,11 +26,11 @@ NEW = {
     )] + ["scripts/native-windows-lab.js","scripts/native-asar-lab.js","scripts/native-windows-package.js","scripts/prepare-native-runtime.js",
           "scripts/check-windows-package.js","test/native-client.test.js","legal/native-runtime.json",
           "docs/images/windows-native-core.png","docs/native-core/INTEGRATION.md",
-          "windows/release-notes/0.20.0.md"],
+          "windows/release-notes/0.20.1.md"],
     "openwrt": ["openwrt/obhod/files/usr/libexec/obhod/"+name for name in ("native","run-native")] +
                ["openwrt/obhod/files/usr/libexec/obhod/native-package.sh",
                 "openwrt/obhod/files/usr/share/obhod/native-packages.tsv",
-                "scripts/test-openwrt-native-choice.py", "openwrt/release-notes/openwrt-0.1.22.md",
+                "scripts/test-openwrt-native-choice.py", "openwrt/release-notes/openwrt-0.1.23.md",
                 "scripts/native-packages.py","scripts/native-luci-lab.js","scripts/native-luci-bridge.js",
                 "scripts/test-openwrt-stop-order.py"],
 }
