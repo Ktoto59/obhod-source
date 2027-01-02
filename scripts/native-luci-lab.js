@@ -200,7 +200,7 @@ async function exercise(source, runtime, coreSource, css, fixture) {
   verify(page.backend.value === firstChoice && page.lastStatus.nativeInstalled, 'default backend');
   report.initialBackend = firstChoice;
   if (fixture.vm) verify(page.lastStatus.nativeWireguard===(fixture.profile==='full'),'Native capabilities differ from installed build');
-  change('backend', 'native');
+  change('kernelList', 'native');
   page.profile.tunnels = fixture.nodes;
   page.profile.routing.activeTunnelId = fixture.nodes[0].id;
   page.subscription = { url: fixture.url, tunnelIds: fixture.nodes.map(t => t.id), intervalHours: 1, autoUpdate: true };
@@ -376,7 +376,7 @@ async function exercise(source, runtime, coreSource, css, fixture) {
   const refused = await call('apply',{settings:JSON.stringify(late),start:false});
   verify(!refused.ok && refused.error.includes('изменился'),'stale legacy switch overwrote Native');
   report.staleBackend=true;
-  change('backend','sing-box');
+  change('kernelList','sing-box');
   await click('saveButton');
   await open();
   verify(page.backend.value === 'sing-box' && JSON.stringify(page.profile) === saved, 'profile changed on return');

@@ -192,18 +192,20 @@ let checkingCore = false;
 let backend = 'sing-box';
 let nativeFlavor = 'full';
 const nativeAvailable = { full: false, proxy: false };
-let rollingBack = false;
-let canRollback = false;
+let customCore = false;
+function selectedCore() {
+  if (backend === 'native') return nativeFlavor === 'proxy' ? 'native-proxy' : 'native';
+  return backend === 'sing-box' && customCore ? 'custom' : backend;
+}
+
 function displayBackend(status) {
   if (status.backend) backend = status.backend;
   if (status.nativeFlavor) nativeFlavor = status.nativeFlavor;
   if (typeof status.nativeFull === 'boolean') nativeAvailable.full = status.nativeFull;
   if (typeof status.nativeProxy === 'boolean') nativeAvailable.proxy = status.nativeProxy;
   if (status.engineVersion) engineVersion = status.engineVersion;
-  if (typeof status.canRollback === 'boolean') canRollback = status.canRollback;
-  $('backendChoice').value = backend;
-  $('nativeFlavor').value = nativeFlavor;
-  $('nativeFlavorField').hidden = backend !== 'native';
+  $('backendChoice').value = selectedCore();
+
   $('nativeDetails').hidden = backend !== 'native';
   $('coreSource').closest('section').hidden = backend !== 'sing-box';
   updateCoreControls();
@@ -227,19 +229,19 @@ function displayBackend(status) {
     'Поколение ' + n.generation + ' · ' + n.result + ' · ' + (n.durationUs ?? 0) + ' мкс',
     'Соединений с прежними правилами — ' + (n.oldFlows ?? 0)
   ].filter(Boolean).join('\n') : '';
-  $('nativeRollback').textContent = n?.pending ? 'Отменить ожидающие изменения' : 'Вернуть предыдущие настройки';
+
 }
 function updateCoreControls() {
-  const locked = running || checkingCore || rollingBack;
+  const locked = running || checkingCore;
   const available = nativeAvailable.full || nativeAvailable.proxy;
   const missing = backend === 'native' && !nativeAvailable[nativeFlavor];
   $('backendChoice').disabled = locked;
-  $('backendChoice').querySelector('[value="native"]').disabled = !available;
-  $('nativeFlavor').disabled = locked || !available;
-  for (const option of $('nativeFlavor').options) option.disabled = !nativeAvailable[option.value];
-  $('pickCore').disabled = $('resetCore').disabled = locked;
-  $('nativeRollback').hidden = !running || !canRollback;
-  $('nativeRollback').disabled = !running || checkingCore || rollingBack;
+  const choice = $('backendChoice');
+  choice.querySelector('[value="native"]').disabled = !nativeAvailable.full;
+  choice.querySelector('[value="native-proxy"]').disabled = !nativeAvailable.proxy;
+  choice.querySelector('[value="custom"]').hidden = !customCore;
+  choice.querySelector('[value="browse"]').hidden = backend !== 'sing-box';
+
   $('backendHint').classList.toggle('warning', missing || backend === 'unknown');
   $('backendHint').textContent = checkingCore ? 'Проверяем совместимость…'
     : running ? 'Чтобы сменить ядро или набор протоколов, отключите сервис на главной странице.'
@@ -252,53 +254,36 @@ function updateCoreControls() {
   $('coreVersion').textContent = checkingCore ? 'Проверяем совместимость…' : engineVersion;
 }
 async function changeBackend() {
-  const selected = $('backendChoice').value;
-  const flavor = selected === 'native' && backend === 'native' ? $('nativeFlavor').value
-    : nativeAvailable.full ? 'full' : 'proxy';
+  const choice = $('backendChoice').value;
+  const selected = choice === 'native-proxy' ? 'native' : choice;
+  const flavor = choice === 'native-proxy' ? 'proxy' : 'full';
+
   checkingCore = true; updateCoreControls();
   try {
     if (routingSaveDirty) throw new Error('Сохраните или отмените изменения перед сменой ядра.');
+    if (choice === 'browse') {
+      const result = await window.obhod.selectCore(false);
+      if (!result) return;
+      engineVersion = result.version;
+      customCore = result.custom;
+      $('coreSource').textContent = 'Свой файл sing-box · до выхода из приложения';
+      renderSummary();
+      return;
+    }
     const { status, profile } = await window.obhod.chooseBackend(selected, flavor);
     config = profile;
-    $('resetCore').hidden = true; $('coreSource').textContent = 'Встроенное ядро';
+    customCore = false;
+    $('coreSource').textContent = 'Встроенное ядро';
+
     displayBackend(status); renderAll();
     toast(selected === 'native' ? 'Выбрано Obhod Native · ' + (flavor === 'full' ? 'полное ядро' : 'облегчённое ядро') : 'Выбрано встроенное ядро sing-box');
   } finally {
-    $('backendChoice').value = backend;
-    $('nativeFlavor').value = nativeFlavor;
+    $('backendChoice').value = selectedCore();
+
     checkingCore = false; updateCoreControls();
   }
 }
-for (const id of ['backendChoice', 'nativeFlavor']) $(id).addEventListener('change', () => guarded(changeBackend));
-$('nativeRollback').addEventListener('click', () => guarded(async () => {
-  if (routingSaveDirty) throw new Error('Сохраните или отмените изменения перед откатом.');
-  rollingBack = true; updateCoreControls();
-  try {
-    const { status, profile } = await window.obhod.rollback();
-    config = profile; displayBackend(status); renderAll();
-    renderSubscription(await window.obhod.subscriptionStatus());
-    toast(status.native?.pending ? 'Для отката выключите и снова включите Native.' : 'Native подтвердил откат');
-  } finally { rollingBack = false; updateCoreControls(); }
-}));
-for (const id of ['pickCore', 'resetCore']) {
-  $(id).addEventListener('click', async () => {
-    checkingCore = true;
-    updateCoreControls();
-    try {
-      const result = await window.obhod.selectCore(id === 'resetCore');
-      if (!result) return;
-      engineVersion = result.version;
-      $('resetCore').hidden = !result.custom;
-      $('coreSource').textContent = result.custom ? 'Выбранное ядро · до выхода из приложения' : 'Встроенное ядро';
-      renderSummary();
-    } catch (error) {
-      toast(cleanErrorMessage(error), true);
-    } finally {
-      checkingCore = false;
-      updateCoreControls();
-    }
-  });
-}
+$('backendChoice').addEventListener('change', () => guarded(changeBackend));
 
 function setRunning(value) {
   const stateChanged = running !== value;

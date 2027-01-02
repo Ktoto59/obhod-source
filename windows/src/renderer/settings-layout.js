@@ -28,13 +28,13 @@
     <div class="backend-fields">
       <label>Использовать<select id="backendChoice" aria-describedby="backendHint" disabled>
         <option value="unknown" hidden disabled>Выберите ядро</option>
-        <option value="native">Obhod Native · по умолчанию</option>
-        <option value="sing-box">sing-box</option>
+        <option value="native">Obhod Native · полное ядро</option>
+        <option value="native-proxy">Obhod Native · только прокси</option>
+        <option value="sing-box">sing-box · встроенное ядро</option>
+        <option value="custom" hidden disabled>sing-box · свой файл</option>
+        <option value="browse">Выбрать sing-box.exe…</option>
       </select></label>
-      <label id="nativeFlavorField" hidden>Набор протоколов<select id="nativeFlavor" aria-describedby="backendHint" disabled>
-        <option value="full">Все протоколы · полное ядро</option>
-        <option value="proxy">Прокси · облегчённое ядро</option>
-      </select></label>
+
     </div>
     <p id="backendHint" role="status">Проверяем доступные ядра…</p>
   </section>
@@ -43,9 +43,9 @@
     <p id="nativeStatus" role="status"></p>
     <details id="nativeDiagnostics" hidden><summary>Сведения о применении настроек</summary><p id="nativeRevisions"></p></details>
     <p>Для перехвата трафика через TUN нужны права администратора. Системный прокси действует только в поддерживающих его программах и не перехватывает UDP.</p>
-    <button id="nativeRollback" class="secondary" hidden>Вернуть предыдущие настройки</button>
+
   </section>`);
-  core.insertAdjacentHTML('beforeend', '<section class="panel"><h2 id="coreSource">Встроенное ядро</h2><p id="coreVersion" role="status"></p><p>Для обычной работы оставьте встроенную версию. Другую сборку можно выбрать на время работы приложения. Перед сменой отключите сервис.</p><div class="header-actions"><button class="secondary" id="pickCore">Выбрать sing-box.exe</button><button class="secondary" id="resetCore" hidden>Вернуть встроенное</button></div></section>');
+  core.insertAdjacentHTML('beforeend', '<section class="panel"><h2 id="coreSource">Встроенное ядро</h2><p id="coreVersion" role="status"></p></section>');
   const network = pane('network', 'Настройки сети', 'Меняйте эти параметры, только если стандартное подключение не подходит');
   pane('backup', 'Перенос настроек', 'Сохраните копию или перенесите Обход на другой компьютер');
   const servicePanel = document.querySelector('[data-routing-section="service"] .panel');

@@ -236,6 +236,12 @@ async function run({mainWindow,service,subscriptions,store,recovery,selectNative
   const js = source => mainWindow.webContents.executeJavaScript(source);
   const click = id => js(`document.getElementById('${id}').click()`);
   const select = (key, id='backendChoice') => js(`{const v=document.getElementById('${id}'); if (v.disabled || v.querySelector('[value="${key}"]').disabled) throw Error('Unavailable choice'); v.value='${key}'; v.dispatchEvent(new Event('change',{bubbles:true}));}`);
+  // Exercise recovery through IPC independently of the core picker.
+  const rollback = () => js(`(async () => {
+    const result = await window.obhod.rollback();
+    config = result.profile; displayBackend(result.status); renderAll();
+    renderSubscription(await window.obhod.subscriptionStatus());
+  })()`);
   const snapshot = async name => {
     if (!process.env.OBHOD_NATIVE_UI_DIR || vmTun) return;
     await until(()=>js("!$('toast').className"), 'notification expired');
@@ -312,20 +318,20 @@ async function run({mainWindow,service,subscriptions,store,recovery,selectNative
     await until(()=>!service.busy && js("typeof config !== 'undefined' && config?.tunnels?.length === 2 && document.querySelectorAll('.pick').length===2"),'renderer');
     assert.equal(service.backend,'sing-box');
     await js("showView('settings');showSettingsPane('core')");
-    assert.ok(await js("$('nativeDetails').hidden && $('nativeFlavorField').hidden && !$('backendChoice').disabled && !$('coreSource').closest('section').hidden"));
+    assert.ok(await js("$('nativeDetails').hidden && $('settings-core').querySelectorAll('select').length===1 && !$('backendChoice').disabled && !$('coreSource').closest('section').hidden"));
     await snapshot('sing-box');
     const original = fs.readFileSync(store.filePath);
     await select('native');
     await until(()=>js("backend==='native' && !checkingCore"),'native selection');
-    assert.ok(await js("!$('nativeDetails').hidden && $('nativeFlavor').value==='full' && $('nativeRollback').hidden && $('coreSource').closest('section').hidden"));
+    assert.ok(await js("!$('nativeDetails').hidden && $('backendChoice').value==='native' && !$('nativeRollback') && $('coreSource').closest('section').hidden"));
     assert.equal(service.native.client.binary(),binary);
     if (proxyBinary && !vmTun) {
-      await select('proxy','nativeFlavor');
+      await select('native-proxy');
       await until(()=>js("nativeFlavor==='proxy' && !checkingCore"),'proxy selection');
       assert.deepEqual(JSON.parse(fs.readFileSync(service.file,'utf8')),{backend:'native',flavor:'proxy'});
       assert.equal(service.native.client.binary(),proxyBinary);
       if (!proxyMode) {
-        await select('full','nativeFlavor');
+        await select('native');
         await until(()=>js("nativeFlavor==='full' && !checkingCore"),'full selection');
         assert.deepEqual(JSON.parse(fs.readFileSync(service.file,'utf8')),{backend:'native',flavor:'full'});
       }
@@ -333,11 +339,11 @@ async function run({mainWindow,service,subscriptions,store,recovery,selectNative
     assert.deepEqual(fs.readFileSync(store.filePath),original);
     report.flavor=service.native.client.flavor;
     report.binary=digest(fs.readFileSync(service.native.client.binary()));
-    assert.equal(await js("$('nativeFlavor').value"),report.flavor);
+    assert.equal(await js("$('backendChoice').value"),report.flavor==='proxy'?'native-proxy':'native');
     await snapshot(report.flavor+'-off');
     await click('powerButton');
     await until(()=>js("running && !$('powerButton').disabled"),'launch');
-    assert.ok(await js("$('backendChoice').disabled && $('nativeFlavor').disabled && $('nativeRollback').hidden"));
+    assert.ok(await js("$('backendChoice').disabled && !$('nativeRollback')"));
     assert.equal(service.process.spawnfile,proxyMode && proxyBinary ? proxyBinary : binary);
     await snapshot(report.flavor+'-on');
     const first = await status(); report.before = first;
@@ -382,9 +388,9 @@ async function run({mainWindow,service,subscriptions,store,recovery,selectNative
     report.reason = await js("$('subscriptionStatus').textContent");
     assert.ok(!report.reason.includes('dummy-only'));
     await js("showView('settings');showSettingsPane('core')");
-    await until(()=>js("!$('nativeRollback').hidden && !$('nativeRollback').disabled"),'manual rollback available');
-    await click('nativeRollback');
-    await until(()=>!service.busy && js("!rollingBack && config.routing.activeTunnelId==='manual-a'"),'manual rollback');
+    await rollback();
+
+    await until(()=>!service.busy && js("config.routing.activeTunnelId==='manual-a'"),'manual rollback');
     const manualBack = await status();
     assert.equal(manualBack.generation,second.generation+1);
     assert.equal(manualBack.pid,first.pid);
@@ -430,8 +436,8 @@ async function run({mainWindow,service,subscriptions,store,recovery,selectNative
     await firstFlow('invalid-rotation','A',refreshed);
     feed=body(a);
     await js("showView('settings');showSettingsPane('core')");
-    await until(()=>js("!$('nativeRollback').hidden && !$('nativeRollback').disabled"),'rollback available');
-    await click('nativeRollback');
+    await rollback();
+
     await until(()=>store.load().tunnels[1].serverPort===b && !service.busy,'rollback');
     const reverted = await status();
     assert.equal(reverted.generation,refreshed.generation+1);
@@ -507,12 +513,12 @@ async function run({mainWindow,service,subscriptions,store,recovery,selectNative
     const confirmed=await status();
     assert.equal(confirmed.active,report.pending.pending);assert.ok(!confirmed.pending);
     await request('confirmed','A'); report.confirmed=confirmed;
-    await click('nativeRollback');
+    await rollback();
     await until(()=>store.read(true).native.pending && !service.busy,'pending rollback');
     assert.equal((await status()).active,confirmed.active);
     await request('rollback-waits','A');
     await synchronized('pending rollback');
-    await click('nativeRollback');
+    await rollback();
     await until(()=>!store.read(true).native.pending && !service.busy,'discard rollback');
     assert.equal((await status()).active,confirmed.active);
     await request('rollback-cancelled','A');

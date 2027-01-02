@@ -175,8 +175,14 @@ app.whenReady().then(async () => {
       page.serverSearch.value='';page.serverFilterAll.click();assert(page.tunnelRows.every(row=>!row.element.hidden),'All server filter restores list');
       assert(!page.ipv6.checked && page.manageDns.checked, 'Native LuCI preserves false checkbox values');
       assert(!page.dnsMode && !page.root.textContent.includes('прежний режим'), 'FakeIP is the only DNS mode');
-      assert(page.coreVersion.value==='1.13.21-obhod.5' && page.coreVersion.options.length===2,'Versions match the selected kernel flavor');
-      assert(page.protocolHelp.textContent.includes('29,7') && page.protocolHelp.textContent.includes('10,5'), 'Package sizes come from router metadata');
+      function chooseCore(view,key) {
+        assert(!view.kernelList.disabled,'Core selector unlocked');
+        view.kernelList.value=key;
+        assert(view.kernelList.value===key,'Available core '+key);
+        view.kernelList.dispatchEvent(new Event('change'));
+      }
+      assert(page.panels.protocols.querySelectorAll('select').length===1 && page.kernelList.options.length===6,'One selector includes Native, sing-box and both sets of builds');
+
       page.selectTab('rules');
       assert(page.pageTitle.textContent==='Правила' && page.pageIntro.textContent.includes('Собственные домены'),'Tab heading follows navigation');
       assert(!page.cidrDetails.open && !page.remoteDetails.open && page.cidrDetails.contains(page.cidrText),'Separate collapsible IP and remote editors');
@@ -372,7 +378,8 @@ app.whenReady().then(async () => {
       await page.installProtocols();
       assert(coreRequests.length === 0, 'Running service cannot switch core');
       await page.operation(rpc.declare({method:'stop'}));
-      page.protocols.value = 'wireguard';
+      chooseCore(page,'full:1.13.21-obhod.5');
+      assert(!page.packageInfo.hidden && page.protocolHelp.textContent.includes('29,7') && page.protocolHelp.textContent.includes('10,5'), 'Package sizes come from router metadata');
       await page.installProtocols();
       assert(coreVersionRequests[0]==='1.13.21-obhod.5','Selected kernel version reaches the install RPC');
       assert(coreRequests[0] === 'full' && page.coreButton.disabled, 'WireGuard installs full core asynchronously');
@@ -386,11 +393,11 @@ app.whenReady().then(async () => {
       page.updateStatus(await rpc.declare({method:'status'})());
       assert(page.coreButton.disabled && page.coreRefresh, 'Block a second package request until versions refresh');
       await page.coreRefresh;
-      page.protocols.value = 'proxy';page.updateCoreVersions();page.coreVersion.value='1.13.21-obhod.3';page.updateProtocolHelp();
+      chooseCore(page,'lite:1.13.21-obhod.3');
       assert(page.coreVersionHelp.textContent.includes('отката'),'Older version explains rollback limitations');
       await page.installProtocols();
       assert(coreRequests[1] === 'lite' && coreVersionRequests[1]==='1.13.21-obhod.3', 'Proxy selection installs the chosen older tiny version');
-      coreBusy = false; page.updateStatus(await rpc.declare({method:'status'})()); await page.coreRefresh; page.markDirty();
+      coreBusy = false; page.updateStatus({...await rpc.declare({method:'status'})(),coreState:'done'}); await page.coreRefresh; page.markDirty();
       await page.updateObhod('check');
       assert(updateRequests[0]==='check' && !page.updateInstall.hidden && page.updateInstall.disabled, 'Update check shows release and protects unsaved drafts');
       assert(page.updateDetails.open && page.updateBadge.textContent==='Новая версия','An available update opens the panel and remains visible in its summary');
@@ -419,7 +426,7 @@ app.whenReady().then(async () => {
       initial.render([{ configured: false }, '', JSON.stringify({version:1,presetIds:['discord','telegram']}), {}, {},
         await rpc.declare({method:'coreVersions'})()]);
       window.firstRunPage = initial;
-      assert(initial.backend.value === 'native' && !initial.legacyControls.open && !initial.nativeInstall.hidden && initial.kernelList.contains(initial.nativeInstall),
+      assert(initial.kernelList.value==='native' && initial.legacyControls.hidden && !initial.nativeInstall.hidden && initial.panels.protocols.contains(initial.nativeInstall),
         'Fresh LuCI opens on Native and offers installation');
       assert(page.backend.value === 'sing-box', 'Existing legacy settings have priority over the new default');
       initial.updateStatus({configured:false,backend:'native',nativeInstalled:false});
@@ -427,19 +434,20 @@ app.whenReady().then(async () => {
       assert(notifications.at(-1).includes('Установите Obhod Native'), 'Do not silently switch to a different runtime');
       initial.updateStatus({configured:false,backend:'native',nativeInstalled:true,nativeWireguard:true,version:'Obhod Native test'});
       assert(initial.nativeInstall.hidden && initial.summaryCore.textContent==='Obhod Native', 'Home tile displays the installed engine');
-      initial.backend.value='sing-box'; initial.backend.dispatchEvent(new Event('change'));
-      assert(!initial.legacyControls.hidden && initial.nativeStatus.hidden, 'Manual choice is possible while stopped');
+      chooseCore(initial,'sing-box');
+      assert(initial.backend.value==='sing-box' && initial.nativeInstall.hidden, 'Manual choice is possible while stopped');
+
       initial.cancelChanges();
-      assert(initial.backend.value==='native' && !initial.legacyControls.open && !initial.dirty, 'Cancel restores the Native selector');
+      assert(initial.kernelList.value==='native' && initial.legacyControls.hidden && !initial.dirty, 'Cancel restores the Native selector');
       assert(initial.profile.tunnels.length === 0 && initial.presetInputs.discord.checked && initial.presetInputs.telegram.checked, 'Installer defaults appear without bundled tunnels');
       assert(!initial.group.checked && !initial.ipv6.checked && !initial.presetInputs.youtube.checked, 'Fresh settings do not check every false boolean');
       const fullPage = new Function('view','rpc','fs','ui','poll','core','E','L','uci', ${JSON.stringify(source)})(view,rpc,fs,ui,{add:()=>{}},core,E,pageL,uci);
       fullPage.render([{coreFlavor:'sing-box',configured:false},'', '', {}, {},await rpc.declare({method:'coreVersions'})()]);
-      assert(fullPage.protocols.value==='all' && fullPage.coreVersion.value==='1.13.21-obhod.5','A full core remains the selected flavor after page reload');
+      assert(fullPage.kernelList.querySelector('option[value="full:1.13.21-obhod.5"]'),'Full build remains available');
       assert(fullPage.backend.value==='native', 'An unrelated installed sing-box package is not a saved choice');
       const chosenPage = new Function('view','rpc','fs','ui','poll','core','E','L','uci', ${JSON.stringify(source)})(view,rpc,fs,ui,{add:()=>{}},core,E,pageL,uci);
       chosenPage.render([{configured:false},'',JSON.stringify({version:1,backend:'sing-box',presetIds:[]})]);
-      assert(chosenPage.backend.value==='sing-box' && !chosenPage.legacyControls.hidden,'An explicit installation choice has priority');
+      assert(chosenPage.backend.value==='sing-box' && chosenPage.kernelList.value!=='native','An explicit installation choice has priority');
       const chosenNative = new Function('view','rpc','fs','ui','poll','core','E','L','uci', ${JSON.stringify(source)})(view,rpc,fs,ui,{add:()=>{}},core,E,pageL,uci);
       chosenNative.render([{configured:true,backend:'native',nativeInstalled:true,running:true},JSON.stringify({...applied,backend:'native'}),JSON.stringify({version:1,backend:'sing-box',presetIds:[]})]);
       assert(chosenNative.backend.value==='native' && chosenNative.backend.disabled && chosenNative.nativeInstall.disabled,
@@ -451,23 +459,24 @@ app.whenReady().then(async () => {
         nativeInstalled:true, legacyInstalled:true, nativeWireguard:true, running:true, enabled:true,
         nativeStatus:JSON.stringify({active:'settings-revision',generation:1,result:'running',durationUs:0,oldFlows:0})};
       packagePage.coreCatalog=installedCatalog;
-      packagePage.updateCoreVersions();
+
       packagePage.updateStatus(nativeState);
       packagePage.selectTab('protocols');
       const list = packagePage.kernelList;
-      const nativeRow = () => list.querySelector('[data-backend="native"]');
-      const otherRow = () => list.querySelector('[data-backend="sing-box"]');
+      const nativeRow = () => list.querySelector('[value="native"]');
+      const otherRow = () => list.querySelector('[value="sing-box"]');
+
       const numRequests = coreRequests.length;
-      assert(nativeRow().textContent.includes('0.2.0-r24') && nativeRow().textContent.includes('0.2.0-r28') &&
-        nativeRow().textContent.includes('Работает') && nativeRow().textContent.includes('Доступно обновление') &&
+      assert(nativeRow().textContent.includes('0.2.0-r24') && packagePage.nativeInstall.textContent.includes('0.2.0-r28') &&
+        nativeRow().textContent.includes('Работает') && !packagePage.nativeInstall.hidden &&
         otherRow().textContent.includes('1.13.21-obhod.5'), 'A full Native install keeps its available upgrade visible beside sing-box');
-      assert(!list.textContent.includes('settings-revision') && !packagePage.nativeDetails.open, 'Package versions do not expose configuration revisions');
-      assert(packagePage.nativeInstall.disabled && otherRow().querySelector('button').disabled && !packagePage.dirty,
+      assert(!list.textContent.includes('settings-revision') && packagePage.panels.diagnostics.contains(packagePage.nativeStatus), 'Package versions do not expose configuration revisions');
+      assert(packagePage.nativeInstall.disabled && list.disabled && !packagePage.dirty,
         'Running service can browse package versions without changing the profile');
       await packagePage.installNative();
       assert(coreRequests.length === numRequests, 'Running service blocks native install even when directly invoked');
       packagePage.updateStatus({...nativeState,enabled:false,running:false});
-      otherRow().querySelector('button').click(); await handlerWork;
+      chooseCore(packagePage,'sing-box');
       assert(packagePage.backend.value==='sing-box' && packagePage.dirty,'Use installed sing-box from the list');
       packagePage.cancelChanges();
       assert(packagePage.backend.value==='native' && !packagePage.dirty, 'Cancelling the list selection restores Native');

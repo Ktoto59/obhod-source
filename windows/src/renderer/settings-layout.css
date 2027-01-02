@@ -99,6 +99,6 @@ html:has(.app-shell.home-active), body:has(.app-shell.home-active) { height: 100
 #settings-core #nativeStatus { color: var(--text); }
 #nativeDiagnostics summary { cursor: pointer; font-size: 13px; color: var(--green); }
 #nativeRevisions { font-variant-numeric: tabular-nums; white-space: pre-line; }
-#nativeRollback { margin-top: 8px; }
+
 #proxyUri { -webkit-text-security: disc; }
 #tunnelCards, #tunnelCards > *, .tunnel-layout > * { min-width: 0; overflow-wrap: anywhere; }
