@@ -1,5 +1,6 @@
 const { randomUUID } = require('node:crypto');
 const path = require('node:path');
+const { bootstrapAddresses, legacyDoH } = require('./dns');
 
 const PODKOP_PRESETS = Object.freeze({
   russia_inside: 'Россия: доступ изнутри', russia_outside: 'Россия: доступ снаружи',
@@ -37,7 +38,7 @@ const DEFAULT_CONFIG = Object.freeze({
     dnsResolverEnabled: false,
     dnsProtocol: 'tls',
     dnsServer: 'one.one.one.one',
-    dnsBootstrap: '1.1.1.1',
+    dnsBootstrapServers: bootstrapAddresses(),
     dnsPath: '/dns-query',
     dnsTtl: 60,
     presetIds: ['discord', 'meta', 'russia_inside', 'telegram', 'google_ai'],
@@ -328,6 +329,7 @@ function validateConfig(input = {}) {
   const legacyTrafficMode = routingInput.enableSystemProxy === false ? 'local-proxy' : 'system-proxy';
   const trafficMode = ['tun', 'system-proxy', 'local-proxy'].includes(routingInput.trafficMode)
     ? routingInput.trafficMode : legacyTrafficMode;
+  const legacyDns = ['udp', 'tcp'].includes(routingInput.dnsProtocol) ? legacyDoH(routingInput.dnsServer) : null;
   const routing = {
     activeTunnelId: routingInput.activeTunnelId ? String(routingInput.activeTunnelId) : null,
     failoverEnabled: routingInput.failoverEnabled === true,
@@ -337,10 +339,10 @@ function validateConfig(input = {}) {
       ? Number(routingInput.failoverTolerance) : 80,
     testUrl: /^https?:\/\//i.test(String(routingInput.testUrl || '')) ? String(routingInput.testUrl) : 'https://www.gstatic.com/generate_204',
     dnsResolverEnabled: routingInput.dnsResolverEnabled === true,
-    dnsProtocol: ['udp', 'tcp', 'tls', 'https'].includes(routingInput.dnsProtocol) ? routingInput.dnsProtocol : 'tls',
-    dnsServer: String(routingInput.dnsServer || 'one.one.one.one').trim().slice(0, 253),
-    dnsBootstrap: String(routingInput.dnsBootstrap || '1.1.1.1').trim().slice(0, 253),
-    dnsPath: String(routingInput.dnsPath || '/dns-query').trim().slice(0, 200),
+    dnsProtocol: legacyDns || routingInput.dnsProtocol === 'https' ? 'https' : 'tls',
+    dnsServer: legacyDns?.[0] || String(routingInput.dnsServer || 'one.one.one.one').trim().slice(0, 253),
+    dnsBootstrapServers: bootstrapAddresses(routingInput.dnsBootstrapServers, routingInput.dnsBootstrap),
+    dnsPath: legacyDns?.[1] || String(routingInput.dnsPath || '/dns-query').trim().slice(0, 200),
     dnsTtl: Number.isInteger(Number(routingInput.dnsTtl)) && Number(routingInput.dnsTtl) >= 1 && Number(routingInput.dnsTtl) <= 86400
       ? Number(routingInput.dnsTtl) : 60,
     presetIds: normalizePresetIds(routingInput.presetIds),
@@ -367,7 +369,6 @@ function validateConfig(input = {}) {
   if (routing.failoverEnabled && routing.failoverTunnelIds.length < 2) routing.failoverEnabled = false;
   if (!Number.isInteger(routing.listenPort) || routing.listenPort < 1024 || routing.listenPort > 65535) throw new Error('Локальный порт должен быть от 1024 до 65535.');
   if (!/^[a-z0-9_.:-]+$/i.test(routing.dnsServer)) throw new Error('Укажите корректный адрес DNS-сервера.');
-  if (!/^[a-z0-9_.:-]+$/i.test(routing.dnsBootstrap)) throw new Error('Укажите корректный адрес bootstrap DNS-сервера.');
   if (!routing.dnsPath.startsWith('/')) throw new Error('Путь DoH должен начинаться с /.');
   return { version: 6, tunnels, routing };
 }

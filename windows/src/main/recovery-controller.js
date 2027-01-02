@@ -26,13 +26,13 @@ class RecoveryController {
     this.pendingUnexpectedExit = false;
   }
 
-  async start(profile) {
+  async start(profile, automatic = false) {
     this.cancelScheduledRecovery();
     this.cancelStabilityTimer();
     this.desiredRunning = true;
     this.crashAttempts = 0;
     try {
-      return await this.service.start(profile);
+      return await this.service.start(profile, automatic);
     } catch (error) {
       this.desiredRunning = false;
       this.cancelScheduledRecovery();
@@ -51,7 +51,10 @@ class RecoveryController {
     return this.service.stop();
   }
 
-  async apply(profile) {
+  async apply(profile, options) {
+    if (this.service.isNative) {
+      return { status: await this.service.apply(profile, options), restarted: false };
+    }
     const restarted = this.service.isRunning();
     if (!restarted) return { status: this.service.status(), restarted: false };
     this.desiredRunning = true;
@@ -121,7 +124,7 @@ class RecoveryController {
       const profile = this.loadProfile();
       const status = this.service.isRunning()
         ? await this.service.restart(profile)
-        : await this.service.start(profile);
+        : await this.service.start(profile, true);
       if (!this.desiredRunning) return status;
       this.onEvent({
         type: 'status',

@@ -3,9 +3,7 @@
 umask 077
 RUN=/var/run/obhod
 work=
-timer=
 cleanup() {
-    [ -z "$timer" ] || { kill "$timer" 2>/dev/null; wait "$timer" 2>/dev/null; }
     if [ -n "$work" ]; then rm -rf "$work"; rmdir /var/lock/obhod-monitor.lock 2>/dev/null; fi
 }
 trap cleanup EXIT
@@ -22,8 +20,8 @@ once() {
     tag=
     probe_at=
     if fetch /proxies "$work/proxies"; then
-        # urltest owns group probes. A fixed server has no urltest telemetry;
-        # retain its single existing probe so failure detection does not regress.
+        # Only explicit diagnostics may probe a fixed server. urltest owns
+        # the measurements used to select a member of a group.
         tag=$(ucode /usr/libexec/obhod/inspect.uc tag "$work/proxies" "${1:-}" 2>/dev/null)
         case "$tag" in
             tunnel-*[!a-zA-Z0-9_-]*|'') ;;
@@ -48,5 +46,7 @@ once() {
     rm -rf "$work"; rmdir /var/lock/obhod-monitor.lock; work=
     return "$result"
 }
-case "$1" in once|diagnose) once "$@"; exit $?;; esac
-while kill -0 "$1" 2>/dev/null; do once; sleep 30 & timer=$!; wait "$timer"; timer=; done
+case "$1" in
+    once|diagnose) once "$@";;
+    *) exit 2;;
+esac

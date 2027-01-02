@@ -1,0 +1,42 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+# The caller holds the existing Obhod apply/job lease.
+umask 077
+RUN=/var/run/obhod
+CORE=/usr/bin/obhod-core
+mkdir -p "$RUN" /etc/obhod || exit 1
+chmod 700 "$RUN" /etc/obhod || exit 1
+if [ ! -x "$CORE" ]; then
+    echo 'Установите экспериментальный пакет obhod-core-native для этой архитектуры.'
+    exit 1
+fi
+version=$("$CORE" version 9>&- 2>/dev/null)
+[ "$(jsonfilter -s "$version" -e '@.ipc' 2>/dev/null)" = 1 ] && [ "$(jsonfilter -s "$version" -e '@.schema' 2>/dev/null)" = 1 ] || {
+    echo 'Версия Native несовместима с клиентом.'
+    exit 1
+}
+op=$1
+if [ "$op" = prepare ] && [ "${OBHOD_CONFIRM_NATIVE:-0}" = 1 ]; then op=confirm; fi
+receipt=$(mktemp "$RUN/native-reply.XXXXXX") || exit 1
+trap 'rm -f "$receipt"' EXIT
+if "$CORE" router -action "$op" -config "${2:--}" > "$receipt" 2>/dev/null; then
+    case "$op" in apply|refresh|rollback|reload|due)
+        rm -f "$RUN/error" "$RUN/subscription-pending" "$RUN/prepared.sha"
+        mv "$receipt" "$RUN/native-last.json" || exit 1 ;;
+    esac
+    exit 0
+fi
+code=$(jsonfilter -i "$receipt" -e '@.error.code' 2>/dev/null)
+field=$(jsonfilter -i "$receipt" -e '@.error.path' 2>/dev/null)
+reason=$(jsonfilter -i "$receipt" -e '@.error.reason' 2>/dev/null)
+case "$code" in
+    conflict) msg='Профиль изменился. Обновите страницу перед сохранением.' ;;
+    unsupported) msg='Эта сборка Native не поддерживает выбранную настройку.' ;;
+    resource_limit) msg='Не хватает ресурсов для подготовки.' ;;
+    commit_failed) msg='Проверьте свободное место для записи журнала.' ;;
+    recovery_failed) msg='Не удалось безопасно восстановить состояние.' ;;
+    *) msg='Native отклонил операцию.' ;;
+esac
+printf '%s %s %s\n' "$msg" "$field" "$reason" > "$RUN/error"
+cat "$RUN/error"
+exit 1

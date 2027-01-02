@@ -27,13 +27,15 @@ spec.loader.exec_module(audit_fixture)
 CORE = ROOT / '.tmp/release-019/binaries/sing-box-linux-amd64-full'
 
 
-def generated():
+def generated(resolver=True):
     source = """const {defaultRouterProfile,generateRouterConfig}=require('./openwrt/lib/config');
 const {parseProxyUri}=require('./shared/profile');
 const profile=defaultRouterProfile();profile.tunnels=[parseProxyUri('socks5://192.0.2.10:1080#Fixture')];
 Object.assign(profile.routing,{activeTunnelId:profile.tunnels[0].id,dnsResolverEnabled:true,dnsProtocol:'udp',dnsServer:'192.0.2.53',
 localLists:[{id:'test',name:'Selected',enabled:true,domains:['example.com'],cidrs:[]}]});
 console.log(JSON.stringify({profile,options:{},config:generateRouterConfig(profile)}));"""
+    if not resolver:
+        source = source.replace('dnsResolverEnabled:true', 'dnsResolverEnabled:false')
     return json.loads(subprocess.check_output(['node', '-e', source], cwd=ROOT))
 
 
@@ -76,14 +78,17 @@ class DNSFilterTests(unittest.TestCase):
                              {'mode': 'filtered-fakeip', 'port': 1156, 'servers': [12065, 12066]})
             self.assertEqual((self.lab / 'etc/obhod/settings.json').read_bytes(), saved)
 
-    def test_disabled_filter_removes_stale_helper_config(self):
-        self.settings['profile']['routing']['dnsResolverEnabled'] = False
+    def test_default_resolver_still_checks_fakeip_and_replaces_stale_helper_config(self):
+        # From 0.1.21 custom and default resolvers both filter selected names.
+        self.settings = generated(False)
+        self.assertFalse(self.settings['profile']['routing']['dnsResolverEnabled'])
         self.write_graph()
         self.fixture.write('var/run/obhod/dns-pool-filter.json', '{}')
-        before = (self.lab / 'var/run/obhod/config.json').read_bytes()
+        before = json.loads((self.lab / 'var/run/obhod/config.json').read_bytes())
         self.prepare_filter()
-        self.assertFalse((self.lab / 'var/run/obhod/dns-pool-filter.json').exists())
-        self.assertEqual((self.lab / 'var/run/obhod/config.json').read_bytes(), before)
+        self.assertEqual(json.loads((self.lab / 'var/run/obhod/dns-pool-filter.json').read_bytes()),
+                         {'mode': 'filtered-fakeip', 'port': 1156, 'servers': [12065, 12066]})
+        self.assertEqual(json.loads((self.lab / 'var/run/obhod/config.json').read_bytes()), before)
 
     def test_migration_rejects_conflicting_loopback_listener(self):
         config = self.settings['config']
@@ -106,10 +111,18 @@ class DNSFilterTests(unittest.TestCase):
         shutil.copyfile(module, self.lab / 'tmp/socket.so')
         (self.lab / 'usr/lib/ucode/socket.so').unlink(missing_ok=True)
 
-    def test_legacy_offline_upgrade_prepares_missing_socket_before_dns_validation(self):
+    def test_explicit_dns_prepare_installs_missing_socket_before_validation(self):
         self.prepare_fixture()
         self.fixture.write('usr/libexec/obhod/dns-pool-install', '#!/bin/sh\necho install >> /tmp/socket-installs\ncp /tmp/socket.so /usr/lib/ucode/socket.so\n')
         before = (self.lab / 'etc/obhod/settings.json').read_bytes()
+        # Package installation belongs to the explicit dns-prepare job.
+        # A service restart alone must never start an installation.
+        self.assertNotEqual(self.fixture.run_in('/usr/libexec/obhod/control', 'prepare').returncode, 0)
+        self.assertFalse((self.lab / 'tmp/socket-installs').exists())
+        token = self.fixture.acquire('job')
+        result = self.fixture.run_in('/usr/libexec/obhod/job', 'worker', 'dns-prepare', token)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.lab / 'var/run/obhod/job-state').read_text().strip(), 'done')
         for _ in range(2):
             result = self.fixture.run_in('/usr/libexec/obhod/control', 'prepare')
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -122,11 +135,36 @@ class DNSFilterTests(unittest.TestCase):
         self.fixture.write('usr/libexec/obhod/dns-pool-install', '#!/bin/sh\nexit 1\n')
         result = self.fixture.run_in('/usr/libexec/obhod/control', 'prepare')
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn('компонент DNS', (self.lab / 'var/run/obhod/error').read_text())
+        self.assertIn('ucode-mod-socket', (self.lab / 'var/run/obhod/error').read_text())
+        token = self.fixture.acquire('job')
+        self.fixture.run_in('/usr/libexec/obhod/job', 'worker', 'dns-prepare', token)
+        self.assertEqual((self.lab / 'var/run/obhod/job-state').read_text().strip(), 'error')
         self.assertFalse((self.lab / 'var/run/obhod/ready').exists())
 
     def test_real_core_filters_dns_before_native_fakeip_and_preserves_mapping(self):
+        self.exercise_core(False)
+
+    def test_mixed_rule_set_checks_the_name_before_choosing_a_resolver(self):
+        self.exercise_core(True)
+
+    def test_name_check_avoids_user_ports_and_refuses_a_missing_matcher(self):
+        config = self.settings['config']
+        config['inbounds'].append({'type': 'mixed', 'tag': 'local', 'listen': '127.0.0.1', 'listen_port': 12071})
+        for rule in config['dns']['rules']:
+            if rule.pop('domain_suffix', None):
+                rule['rule_set'] = ['domains']
+        self.write_graph()
+        self.prepare_filter()
+        file = self.lab / 'var/run/obhod/dns-pool-filter.json'
+        self.assertEqual(json.loads(file.read_bytes())['matchPort'], 12073)
+        config['inbounds'].append({'type': 'mixed', 'tag': 'other', 'listen': '127.0.0.1', 'listen_port': 12074})
+        self.write_graph()
+        self.prepare_filter(success=False)
+        self.assertFalse(file.exists())
+
+    def exercise_core(self, mixed):
         calls = []
+        routes = []
         policy = {'blocked': False}
 
         class Upstream(socketserver.BaseRequestHandler):
@@ -138,20 +176,28 @@ class DNSFilterTests(unittest.TestCase):
                 end += 5
                 question = packet[12:end]
                 calls.append(question)
+                routes.append(handler.server.route)
                 mutable = b'mutable' in question
                 blocked = b'blocked' in question or (mutable and policy['blocked'])
                 refused = b'refused' in question
                 address = socket.inet_aton('0.0.0.0' if blocked else '203.0.113.42')
                 response = packet[:2] + struct.pack('!HHHHH', 0x8185 if refused else 0x8180, 1, 0 if refused else 1, 0, 0) + question
                 if not refused:
-                    response += b'\xc0\x0c' + struct.pack('!HHIH', 1, 1, 0 if mutable else 60, 4) + address
+                    kind = int.from_bytes(question[-4:-2], 'big')
+                    if kind == 16:
+                        address = b'\x03lab'
+                    if kind == 28:
+                        address = socket.inet_pton(socket.AF_INET6, '2001:db8::42')
+                    response += b'\xc0\x0c' + struct.pack('!HHIH', kind, 1, 0 if mutable else 60, len(address)) + address
                 sock.sendto(response, handler.client_address)
 
-        server = socketserver.ThreadingUDPServer(('127.0.0.1', 0), Upstream)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        self.addCleanup(server.server_close)
-        self.addCleanup(server.shutdown)
+        def upstream(tag):
+            server = socketserver.ThreadingUDPServer(('127.0.0.1', 0), Upstream)
+            server.route = tag
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+            return server.server_address[1]
         config = self.settings['config']
         config['inbounds'] = [i for i in config['inbounds'] if i['type'] == 'direct']
         config['outbounds'] = [{'type': 'direct', 'tag': 'direct'}, {'type': 'direct', 'tag': 'proxy'}]
@@ -161,9 +207,36 @@ class DNSFilterTests(unittest.TestCase):
         # Rebuild real resolvers explicitly; no proxy connection or WAN is needed.
         config['dns']['servers'] = [s for s in config['dns']['servers'] if s['tag'] not in ['direct-dns', 'proxy-dns', 'bootstrap-dns']]
         for tag in ['direct-dns', 'proxy-dns', 'bootstrap-dns']:
-            config['dns']['servers'].append({'type': 'udp', 'tag': tag, 'server': '127.0.0.1', 'server_port': server.server_address[1]})
+            config['dns']['servers'].append({'type': 'udp', 'tag': tag, 'server': '127.0.0.1', 'server_port': upstream(tag)})
+        if mixed:
+            config['route']['rule_set'] = [
+                {'type': 'inline', 'tag': 'domains', 'rules': [{'domain_suffix': ['listed.example']}]},
+                {'type': 'inline', 'tag': 'mixed', 'rules': [
+                    {'domain_suffix': ['mixed.example']},
+                    {'ip_cidr': ['127.0.0.0/8', '2001:db8:5::/48']},
+                ]},
+            ]
+            for rule in list(config['dns']['rules']):
+                if 'domain_suffix' in rule:
+                    clone = dict(rule)
+                    del clone['domain_suffix']
+                    clone['rule_set'] = ['domains', 'mixed']
+                    config['dns']['rules'].append(clone)
         self.write_graph()
         self.prepare_filter()
+        if mixed:
+            graph = self.lab / 'var/run/obhod/config.json'
+            saved = json.loads(graph.read_bytes())
+            self.prepare_filter()
+            self.assertEqual(json.loads(graph.read_bytes()), saved)
+            # Simulate valid responses on the local matcher socket that are
+            # neither the selected result nor the exact permission marker.
+            for domain, rule in [('invalid.mixed.example', {'answer': ['. 1 IN A 192.0.2.64']}),
+                                 ('refusal.mixed.example', {'rcode': 'REFUSED'}),
+                                 ('empty.mixed.example', {'rcode': 'NOERROR'})]:
+                saved['dns']['rules'].insert(0, dict(inbound=['dns-filter-match-in'], domain=[domain],
+                                                       action='predefined', **rule))
+            graph.write_text(json.dumps(saved))
         self.assertTrue(CORE.is_file(), str(CORE))
         shutil.copyfile(CORE, self.lab / 'usr/bin/sing-box')
         (self.lab / 'usr/bin/sing-box').chmod(0o755)
@@ -194,9 +267,9 @@ class DNSFilterTests(unittest.TestCase):
         core = start(['/usr/bin/sing-box', 'run', '-c', '/var/run/obhod/config.json'])
         helper = start(['/usr/bin/ucode', '/usr/libexec/obhod/dns-pool.uc', '/var/run/obhod/dns-pool-filter.json'])
 
-        def query(name, port=1053):
+        def query(name, port=1053, kind=1):
             wire = struct.pack('!HHHHHH', 4242, 256, 1, 0, 0, 0)
-            wire += b''.join(bytes([len(label)]) + label.encode() for label in name.split('.')) + b'\0\0\1\0\1'
+            wire += b''.join(bytes([len(label)]) + label.encode() for label in name.split('.')) + b'\0' + struct.pack('!HH', kind, 1)
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
                 sock.settimeout(2)
                 sock.sendto(wire, ('127.0.0.1', port))
@@ -228,6 +301,29 @@ class DNSFilterTests(unittest.TestCase):
         probe = query('fakeip-check.obhod.example.com')
         self.assertIn(ipaddress.ip_address(probe[-4:]), ipaddress.ip_network('198.18.0.0/15'))
         self.assertEqual(len(calls), count, 'synthetic probe must never reach filtering upstream')
+        if mixed:
+            for name in ('invalid', 'refusal', 'empty'):
+                before = len(routes)
+                self.assertEqual(query(name + '.mixed.example', kind=16)[3] & 15, 2)
+                self.assertEqual(routes[before:], [])
+            for suffix, selected in [('mixed.example', True), ('listed.example', True), ('ordinary.example', False)]:
+                for kind in (16, 1):
+                    with self.subTest(suffix=suffix, kind=kind):
+                        before = len(routes)
+                        ans = query('check.' + suffix, kind=kind)
+                        self.assertEqual(ans[3] & 15, 0)
+                        self.assertEqual(routes[before:], ['proxy-dns' if selected else 'direct-dns'])
+                        if kind == 16:
+                            self.assertEqual(ans[-4:], b'\x03lab')
+                        elif selected:
+                            self.assertIn(ipaddress.ip_address(ans[-4:]), ipaddress.ip_network('198.18.0.0/15'))
+                        else:
+                            self.assertEqual(ans[-4:], socket.inet_aton('203.0.113.42'))
+            for kind in (28, 64, 65):
+                before = len(routes)
+                ans = query('quiet.mixed.example', kind=kind)
+                self.assertEqual((ans[3] & 15, int.from_bytes(ans[6:8], 'big')), (0, 0))
+                self.assertEqual(routes[before:], [])
 
 
 if __name__ == '__main__':

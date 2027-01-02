@@ -1,0 +1,33 @@
+Obhod Native Core 0.2.0-experimental
+Copyright (C) 2026 Obhod contributors
+
+This Go program is free software. You can redistribute it and/or modify
+it under the terms of the GNU General Public License as published by
+the Free Software Foundation, either version 3 of the License, or (at
+your option) any later version. It comes WITHOUT ANY WARRANTY. See
+COPYING for the terms. The corresponding source and build scripts for
+this local experiment accompany the binaries in the source archive.
+
+On 2026-12-30 the following upstream client routines were adapted.
+Changes, exact versions, reproducible transformations and checksums are
+recorded in the headers and in scripts/import-*.py.
+
+* internal/reality from SagerNet/sing-box common/tls/reality_client.go
+  628cb31ffa79cffffd34c2f9cde6cae044e4fc12, without HTTP fallback.
+* internal/trojan from SagerNet/sing-box transport/trojan/protocol.go
+  at the same revision, client framing only, with payload release and
+  an opening frame suitable for a fixed-length HTTP/1 request body.
+* internal/vision from SagerNet/sing-vmess vless a0c58542bd9d, including
+  Go pointer retention, TLS field compatibility checks, incremental
+  framing, synchronized duplex observation and initialized padding.
+* internal/anysession from anytls/sing-anytls v0.0.11, limited to client
+  framing with synchronization, bounds and cancellation changes.
+
+This project is independent of the upstream projects. Their names are
+used to credit source and identify interoperability targets only.
+See THIRD-PARTY.txt for original notices and license texts. The Windows
+build includes the unmodified signed Wintun amd64 library from sing-tun.
+See WINTUN-LICENSE.txt in the Windows package and the source archive.
+
+Each independently invoked Obhod application retains its original
+license. Scripts and tests carry their respective SPDX headers.

@@ -13,6 +13,8 @@ $runtimeManifest = Get-Content -Raw -Encoding UTF8 $runtimeManifestPath | Conver
 $gplRuntime = $runtimeManifest.components | Where-Object { $_.licenseExpression -like 'GPL*' } | Select-Object -First 1
 if (-not $gplRuntime) { throw 'Bundled GPL runtime is missing from legal/runtime-components.json.' }
 $runtimeSourceArchive = Join-Path $releaseDirectory $gplRuntime.releaseSourceName
+$nativeRuntime = Get-Content -Raw -Encoding UTF8 (Join-Path $projectDirectory 'legal\native-runtime.json') | ConvertFrom-Json
+$nativeSourceArchive = Join-Path $projectDirectory "artifacts\native-switch\packages\$($nativeRuntime.releaseSourceName)"
 $legalArchive = Join-Path $releaseDirectory "Obhod-$version-licenses.zip"
 $repository = 'Ktoto59/obhod-releases'
 $tag = "v$version"
@@ -54,6 +56,15 @@ try {
   if ($releaseExists) { throw "Release $tag already exists." }
 
   Invoke-CheckedCommand { npm test } 'Tests failed.'
+  $nativeTree = (git rev-parse HEAD:obhod-core).Trim()
+  if ($nativeTree -ne $nativeRuntime.sourceTree -or -not (Test-Path -LiteralPath $nativeSourceArchive -PathType Leaf)) {
+    throw 'Prepare matching Obhod Native sources and update legal/native-runtime.json before release.'
+  }
+  $nativeSourceHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $nativeSourceArchive).Hash.ToLowerInvariant()
+  $nativeSums = Join-Path (Split-Path -Parent $nativeSourceArchive) 'SHA256SUMS'
+  if ((Get-Content -LiteralPath $nativeSums -Encoding UTF8) -cnotcontains "$nativeSourceHash  $($nativeRuntime.releaseSourceName)") {
+    throw 'Native source checksum mismatch.'
+  }
   Invoke-CheckedCommand { npm run build:installer } 'Installer build failed.'
 
   Invoke-WebRequest -UseBasicParsing -Uri $gplRuntime.sourceArchiveUrl -OutFile $runtimeSourceArchive
@@ -66,6 +77,8 @@ try {
     (Join-Path $projectDirectory 'LICENSES'),
     (Join-Path $projectDirectory 'THIRD_PARTY_NOTICES.md'),
     (Join-Path $projectDirectory 'legal'),
+    (Join-Path $projectDirectory 'windows\runtime\native-licenses'),
+    (Join-Path $projectDirectory 'docs\native-core\INTEGRATION.md'),
     (Join-Path $projectDirectory 'windows\docs\BUILDING_RUNTIME.md'),
     (Join-Path $projectDirectory 'docs\LICENSING.md')
   ) -DestinationPath $legalArchive
@@ -96,6 +109,8 @@ try {
       sourceRepository = 'Ktoto59/obhod-source'
       sourceCommit = $sourceCommit
       runtimeSourceRevision = $gplRuntime.revision
+      nativeSourceRevision = $nativeRuntime.revision
+      nativeSourceArchiveSha256 = $nativeSourceHash
       runtimeSourceArchiveSha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $runtimeSourceArchive).Hash.ToLowerInvariant()
       preparedAt = [DateTime]::UtcNow.ToString('o')
     }
@@ -118,7 +133,7 @@ try {
   }
 
   $releaseArguments = @(
-    'release', 'create', $tag, $installer, $blockmap, $manifest, $runtimeSourceArchive, $legalArchive,
+    'release', 'create', $tag, $installer, $blockmap, $manifest, $runtimeSourceArchive, $nativeSourceArchive, $legalArchive,
     '--repo', $repository, '--target', $releaseCommit, '--title', "$productName $version"
   )
   if (Test-Path -LiteralPath $notesFile) {

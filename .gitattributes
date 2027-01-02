@@ -3,3 +3,6 @@
 *.ico binary
 openwrt/** text eol=lf
 scripts/build-openwrt* text eol=lf
+# Keep the upstream license files byte-identical in source and binary bundles.
+obhod-core/WINTUN-LICENSE.txt -text whitespace=cr-at-eol
+obhod-core/COPYING whitespace=-blank-at-eof

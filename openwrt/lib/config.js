@@ -9,7 +9,7 @@ function configureFakeIp(config, profile, options) {
   });
   const direct = profile.routing.dnsResolverEnabled
     ? { ...config.dns.servers.find(server => server.tag === 'proxy-dns'), tag: 'direct-dns' }
-    : { type: 'udp', tag: 'direct-dns', server: '1.1.1.1' };
+    : config.dns.servers.find(server => server.tag === 'direct-dns');
   delete direct.detour;
   config.dns.servers = [direct, ...config.dns.servers.filter(server => server.tag !== 'direct-dns')];
   config.dns.servers.push({ type: 'fakeip', tag: 'fake-dns', inet4_range: '198.18.0.0/15', ...(options.ipv6 === true ? { inet6_range: '2001:2::/48' } : {}) });
@@ -77,8 +77,7 @@ function configureKernelRouting(config) {
   tun.strict_route = false;
 }
 
-function configureFilteredFakeIp(config, profile) {
-  if (!profile.routing.dnsResolverEnabled) return;
+function configureFilteredFakeIp(config) {
   const ports = [1156, 12065, 12066];
   if (config.inbounds.some(inbound => ports.includes(inbound.listen_port))) {
     throw new Error('Локальный порт прокси занят проверкой DNS. Выберите другой порт прокси.');
@@ -120,11 +119,14 @@ function generateRouterConfig(input, options = {}) {
   }
   const config = generateConfig(profile);
   const tun = config.inbounds.find((inbound) => inbound.type === 'tun');
+  delete tun.route_exclude_address; // The OpenWrt bootstrap process uses the auto_redirect output mark.
   // lo enables the native output chains too: router tools receive FakeIP from
   // dnsmasq just like LAN clients. The same positive set keeps other output direct.
   Object.assign(tun, { auto_redirect: true, stack: 'system', include_interface: [...interfaces, 'lo'] });
   if (options.ipv6 === true) tun.address.push('fdfe:dcba:9876::1/126');
   config.dns.strategy = options.ipv6 === true ? 'prefer_ipv4' : 'ipv4_only';
+  config.route.default_domain_resolver = { server: 'direct-dns', strategy: config.dns.strategy };
+  config.outbounds.find(outbound => outbound.tag === 'direct').domain_resolver = config.route.default_domain_resolver;
   config.dns.reverse_mapping = true;
   config.log = { level: profile.routing.enableDiagnostics ? 'info' : 'warn', timestamp: true };
   // The service adds a random secret to the runtime copy before starting.
@@ -141,7 +143,7 @@ function generateRouterConfig(input, options = {}) {
   for (const rule of config.route.rules) if (rule.action === 'sniff') rule.timeout = '1s';
   configureFakeIp(config, profile, options);
   configureDnsPool(config, profile, options);
-  configureFilteredFakeIp(config, profile);
+  configureFilteredFakeIp(config);
   configureKernelRouting(config);
   if (options.disableQuic === true) config.route.rules.splice(1, 0, { network: 'udp', port: 443, action: 'reject' });
   if (options.downloadListsViaProxy === true) {

@@ -1,5 +1,6 @@
 const { validateConfig } = require('./profile');
 const net = require('node:net');
+const { BOOTSTRAP_DEFAULTS, BOOTSTRAP_HOSTS, pinnedDoH } = require('./dns');
 
 const PRESET_BASE = 'https://github.com/itdoginfo/allow-domains/releases/latest/download';
 
@@ -24,7 +25,7 @@ function makeWireGuardEndpoint(tunnel, tag = 'proxy') {
   return {
     type: 'wireguard', tag, system: false, mtu: tunnel.mtu,
     address: addresses, private_key: tunnel.privateKey, peers: [peer],
-    domain_resolver: { server: 'direct-dns', strategy: ipv4Only ? 'ipv4_only' : 'prefer_ipv4' },
+    domain_resolver: { server: 'bootstrap-dns', strategy: ipv4Only ? 'ipv4_only' : 'prefer_ipv4' },
     ...(ipv4Only ? { inet4_bind_address: '0.0.0.0' } : {})
   };
 }
@@ -57,7 +58,7 @@ function makeTls(tunnel) {
 function makeProxyOutbound(tunnel, tag) {
   const base = {
     type: tunnel.type === 'socks5' ? 'socks' : tunnel.type, tag, server: tunnel.server, server_port: tunnel.serverPort,
-    domain_resolver: { server: 'direct-dns', strategy: 'ipv4_only' }
+    domain_resolver: { server: 'bootstrap-dns', strategy: 'ipv4_only' }
   };
   if (['socks5', 'http'].includes(tunnel.type)) {
     if (tunnel.username) base.username = tunnel.username;
@@ -141,16 +142,18 @@ function makeAwgEndpoint(tunnel, tag = 'proxy') {
     h1: tunnel.h1, h2: tunnel.h2, h3: tunnel.h3, h4: tunnel.h4,
     i1: tunnel.i1, i2: tunnel.i2, i3: tunnel.i3, i4: tunnel.i4, i5: tunnel.i5,
     peers: [peer],
-    domain_resolver: { server: 'direct-dns', strategy: ipv4Only ? 'ipv4_only' : 'prefer_ipv4' },
+    domain_resolver: { server: 'bootstrap-dns', strategy: ipv4Only ? 'ipv4_only' : 'prefer_ipv4' },
     ...(ipv4Only ? { inet4_bind_address: '0.0.0.0' } : {})
   };
 }
 
-function makeProxyDnsServer(config, proxyTag, fallbackServer) {
+function makeProxyDnsServer(config, proxyTag) {
   if (!config.routing.dnsResolverEnabled) {
-    // Every supported group member can carry TCP, including HTTP CONNECT and
-    // SOCKS servers without UDP ASSOCIATE. A fixed peer keeps its original DNS.
-    return { tag: 'proxy-dns', type: config.routing.failoverEnabled ? 'tcp' : 'udp', server: fallbackServer || '8.8.8.8', detour: proxyTag };
+    return pinnedDoH('proxy-dns', '8.8.8.8', proxyTag);
+  }
+  const { dnsProtocol, dnsServer, dnsPath } = config.routing;
+  if (dnsProtocol === 'https' && Object.hasOwn(BOOTSTRAP_HOSTS, dnsServer) && dnsPath === '/dns-query') {
+    return pinnedDoH('proxy-dns', dnsServer, proxyTag);
   }
   const server = {
     tag: 'proxy-dns', type: config.routing.dnsProtocol, server: config.routing.dnsServer, detour: proxyTag
@@ -165,7 +168,7 @@ function makeProxyDnsServer(config, proxyTag, fallbackServer) {
   return server;
 }
 
-function generateConfig(input) {
+function generateConfig(input, { bootstrapPort = 1155 } = {}) {
   const preparedRuleSets = Array.isArray(input?.preparedRuleSets) ? input.preparedRuleSets : [];
   const controllerPort = Number(input?.routing?.controllerPort);
   const config = validateConfig(input);
@@ -175,11 +178,6 @@ function generateConfig(input) {
     ? config.routing.failoverTunnelIds.map((id) => config.tunnels.find((item) => item.id === id)).filter(Boolean)
     : [tunnel];
   const ipv4Only = selectedTunnels.every((item) => !isWireGuardFamily(item) || item.networkFamily !== 'dual');
-  // A urltest group can select any member, including one which cannot reach a
-  // different WireGuard peer's private resolver. Use the public default through
-  // the group; explicit DNS settings still take precedence in makeProxyDnsServer.
-  const proxyDns = !config.routing.failoverEnabled && isWireGuardFamily(tunnel)
-    ? (ipv4Only ? tunnel.dns.find((value) => !value.includes(':')) : tunnel.dns[0]) : null;
   const proxyTag = config.routing.failoverEnabled ? 'proxy' : tunnelTag(tunnel);
   const enabledApplicationRules = config.routing.trafficMode === 'tun'
     ? config.routing.applicationRules.filter((item) => item.enabled)
@@ -212,24 +210,27 @@ function generateConfig(input) {
     ...config.routing.presetIds.map((id) => presetRuleSet(id, preparedRuleSets, config.routing.updateInterval)),
     ...enabledRemote.map((list) => remoteRuleSet(list, preparedRuleSets, config.routing.updateInterval))
   ];
+  for (const set of ruleSets) if (set.type === 'remote') set.download_detour = 'dns-infrastructure';
   const dnsRouteOptions = config.routing.dnsResolverEnabled ? { rewrite_ttl: config.routing.dnsTtl } : {};
-  const dnsRules = enabledApplicationRules.map((applicationRule) => ({
+  const dnsRules = config.routing.localLists
+    .filter((item) => item.enabled && item.domains.length)
+    .map((item) => ({ domain_suffix: item.domains, action: 'route', server: 'proxy-dns', ...dnsRouteOptions }));
+  const dnsRuleSetTags = [...presetTags, ...enabledRemote.filter((item) => item.kind === 'domains').map((item) => `remote-${item.id}`)];
+  if (dnsRuleSetTags.length) dnsRules.push({ rule_set: dnsRuleSetTags, action: 'route', server: 'proxy-dns', ...dnsRouteOptions });
+  dnsRules.push(...enabledApplicationRules.map((applicationRule) => ({
     process_path: [applicationRule.path], action: 'route',
     server: applicationRule.action === 'direct' ? 'direct-dns' : 'proxy-dns',
     ...(applicationRule.action === 'proxy' ? dnsRouteOptions : {})
-  }));
-  dnsRules.push(...config.routing.localLists
-    .filter((item) => item.enabled && item.domains.length)
-    .map((item) => ({ domain_suffix: item.domains, action: 'route', server: 'proxy-dns', ...dnsRouteOptions })));
-  const dnsRuleSetTags = [...presetTags, ...enabledRemote.filter((item) => item.kind === 'domains').map((item) => `remote-${item.id}`)];
-  if (dnsRuleSetTags.length) dnsRules.push({ rule_set: dnsRuleSetTags, action: 'route', server: 'proxy-dns', ...dnsRouteOptions });
+  })));
 
   const inbounds = [{ type: 'mixed', tag: 'mixed-in', listen: '127.0.0.1', listen_port: config.routing.listenPort }];
   if (config.routing.trafficMode === 'tun') {
     inbounds.unshift({
       type: 'tun', tag: 'tun-in', interface_name: 'obhod-tun',
       address: ['172.19.0.1/30'], mtu: 1500, stack: 'mixed',
-      auto_route: true, strict_route: config.routing.strictRoute
+      auto_route: true, strict_route: config.routing.strictRoute,
+      // The desktop bootstrap listener runs outside sing-box's own dialer.
+      route_exclude_address: BOOTSTRAP_DEFAULTS.map(address => `${address}/32`)
     });
   }
 
@@ -240,11 +241,12 @@ function generateConfig(input) {
     } : {}),
     dns: {
       servers: [
-        { tag: 'direct-dns', type: 'https', server: '1.1.1.1' },
-        ...(config.routing.dnsResolverEnabled ? [{ tag: 'bootstrap-dns', type: 'udp', server: config.routing.dnsBootstrap }] : []),
-        makeProxyDnsServer(config, proxyTag, proxyDns)
+        pinnedDoH('direct-dns', '1.1.1.1'),
+        { tag: 'bootstrap-dns', type: 'tcp', server: '127.0.0.1', server_port: bootstrapPort },
+        makeProxyDnsServer(config, proxyTag)
       ],
       rules: dnsRules,
+      independent_cache: true,
       final: 'direct-dns'
     },
     inbounds,
@@ -252,7 +254,8 @@ function generateConfig(input) {
       ? makeAwgEndpoint(item, tunnelTag(item))
       : makeWireGuardEndpoint(item, tunnelTag(item)))),
     outbounds: [
-      { type: 'direct', tag: 'direct' },
+      { type: 'direct', tag: 'direct', domain_resolver: { server: 'direct-dns', strategy: ipv4Only ? 'ipv4_only' : 'prefer_ipv4' } },
+      { type: 'direct', tag: 'dns-infrastructure', domain_resolver: { server: 'bootstrap-dns', strategy: 'ipv4_only' } },
       ...selectedTunnels.filter((item) => !isWireGuardFamily(item)).map((item) => makeProxyOutbound(item, tunnelTag(item))),
       ...(config.routing.failoverEnabled ? [{
         type: 'urltest', tag: 'proxy', outbounds: selectedTunnels.map(tunnelTag),
@@ -268,8 +271,8 @@ function generateConfig(input) {
   };
 }
 
-function stringifyConfig(config, redact = false) {
-  const result = generateConfig(config);
+function stringifyConfig(config, redact = false, options) {
+  const result = generateConfig(config, options);
   if (redact) {
     for (const endpoint of result.endpoints || []) {
       endpoint.private_key = '••••••••';

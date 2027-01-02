@@ -6,6 +6,7 @@ const os = require('node:os');
 const http = require('node:http');
 const net = require('node:net');
 const { spawn } = require('node:child_process');
+const { once } = require('node:events');
 const { SingBoxService } = require('../windows/src/main/sing-box-service');
 const { generateConfig, tunnelTag } = require('../shared/config-generator');
 const { DEFAULT_CONFIG } = require('../shared/profile');
@@ -32,7 +33,7 @@ function makeService() {
   return service;
 }
 
-async function requestThroughSingBox(connection, targetUrl) {
+async function requestThroughSingBox(connection, targetUrl, proxy) {
   const service = makeService();
   const listenPort = await service.findFreePort();
   const profile = structuredClone(DEFAULT_CONFIG);
@@ -50,21 +51,40 @@ async function requestThroughSingBox(connection, targetUrl) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'obhod-proxy-integration-'));
   const configPath = path.join(directory, 'config.json');
   fs.writeFileSync(configPath, JSON.stringify(configuration));
+  // A Windows TerminateProcess while the proxy is still draining can
+  // reset its accepted socket even after a successful HTTP response.
+  // Count the actual connection and wait for its FIN before teardown.
+  const sessions = [];
+  const track = (socket) => {
+    sessions.push(once(socket, 'close', { signal: AbortSignal.timeout(10000) })
+      .then(([hadError]) => hadError, (error) => error));
+  };
+  proxy.on('connection', track);
   const child = spawn(binary, ['run', '-c', configPath], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
   try {
     await service.waitUntilReady(child, listenPort);
-    return await new Promise((resolve, reject) => {
+    const status = await new Promise((resolve, reject) => {
       const request = http.get({
         host: '127.0.0.1', port: listenPort, path: targetUrl,
-        headers: { Host: new URL(targetUrl).host }, timeout: 8000
+        agent: false, headers: { Host: new URL(targetUrl).host, Connection: 'close' }, timeout: 8000
       }, (response) => {
+        response.once('error', reject);
+        response.once('end', () => {
+          if (!response.complete) reject(new Error('Incomplete test response'));
+          else resolve(response.statusCode);
+        });
         response.resume();
-        response.on('end', () => resolve(response.statusCode));
       });
       request.once('timeout', () => request.destroy(new Error('Request timed out')));
       request.once('error', reject);
     });
+    assert.equal(sessions.length, 1, 'expected a new connection through the test proxy');
+    const closed = await sessions[0];
+    if (closed instanceof Error) throw closed;
+    assert.equal(closed, false, 'test proxy reported an interrupted connection');
+    return status;
   } finally {
+    proxy.off('connection', track);
     child.kill();
     await Promise.race([
       new Promise((resolve) => child.once('exit', resolve)),
@@ -183,7 +203,7 @@ test('performs real requests through authenticated HTTP and SOCKS5 proxies', {
   timeout: 30000
 }, async () => {
   const target = http.createServer((request, response) => {
-    response.writeHead(204);
+    response.writeHead(204, { Connection: 'close' });
     response.end();
   });
   const httpProxy = createHttpProxy('alice', 'http-secret');
@@ -196,18 +216,18 @@ test('performs real requests through authenticated HTTP and SOCKS5 proxies', {
     const httpStatus = await requestThroughSingBox({
       id: 'http-auth', type: 'http', name: 'HTTP auth', server: '127.0.0.1',
       serverPort: httpPort, username: 'alice', password: 'http-secret'
-    }, targetUrl);
+    }, targetUrl, httpProxy);
     const socksStatus = await requestThroughSingBox({
       id: 'socks-auth', type: 'socks5', name: 'SOCKS auth', server: '127.0.0.1',
       serverPort: socksPort, username: 'bob', password: 'socks-secret'
-    }, targetUrl);
+    }, targetUrl, socksProxy);
     assert.equal(httpStatus, 204);
     assert.equal(socksStatus, 204);
     assert.equal(httpProxy.seen[0].authorization, `Basic ${Buffer.from('alice:http-secret').toString('base64')}`);
     await assert.rejects(makeService().probeTunnel({
       id: 'http-wrong-auth', type: 'http', name: 'Wrong auth', server: '127.0.0.1',
       serverPort: httpPort, username: 'alice', password: 'wrong-password'
-    }), /имя пользователя и пароль/i);
+    }, targetUrl), /имя пользователя и пароль/i);
   } finally {
     await Promise.all([close(target), close(httpProxy), close(socksProxy)]);
   }

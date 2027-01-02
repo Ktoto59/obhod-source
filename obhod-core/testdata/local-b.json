@@ -1,0 +1,15 @@
+{
+  "schema": 1,
+  "base": "lab-a",
+  "revision": "lab-b",
+  "listen": "127.0.0.1:19080",
+  "mode": "local-proxy",
+  "limits": {"tcp": 64, "udp": 16, "udpIdle": 20, "memoryMiB": 64},
+  "nodes": [
+    {"id":"A", "type":"socks5", "server":"127.0.0.1", "port":19081},
+    {"id":"B", "type":"socks5", "server":"127.0.0.1", "port":19082}
+  ],
+  "groups": [{"id":"pick", "members":["A","B"], "selected":"B"}],
+  "rules": [{"id":"test", "cidrs":["127.0.0.1/32"], "ports":[19083], "target":"pick"}],
+  "final":"block"
+}

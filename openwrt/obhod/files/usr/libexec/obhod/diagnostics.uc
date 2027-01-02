@@ -2,7 +2,12 @@
 import { readfile, access } from 'fs';
 let work = ARGV[0], settings = json(readfile('/etc/obhod/settings.json') || '{}');
 let running = access('/var/run/obhod/ready');
-let route = json(readfile(work + '/route') || '{}').route || {};
+let native = settings.backend == 'native';
+if (native && running && settings.nativePending)
+    settings = json(readfile('/etc/obhod/native-confirmed.json') || '{}');
+let firewall = native ? 'obhod_native' : 'sing-box';
+let telemetry = json(readfile(work + '/route') || '{}');
+let route = native ? telemetry : (telemetry.route || {});
 let devices = settings.options?.interfaces || ['br-lan'];
 let missing = filter(devices, name => !access('/sys/class/net/' + name));
 let intercept = !!running && !!access('/sys/class/net/obhod-tun') && !!access(work + '/firewall-ok');
@@ -19,9 +24,9 @@ let checks = [
     { name: 'Конфигурация', ok: access(work + '/config-ok'), message: access(work + '/config-ok') ? 'Ядро принимает сохранённые настройки.' : (trim(readfile(work + '/config-error') || '') || 'Проверка конфигурации не завершилась.') },
     { name: 'Служба', ok: running, message: running ? 'Служба запущена и готова.' : 'Обход выключен. Включите его для проверки маршрута.' },
     { name: 'LAN-интерфейсы', ok: !length(missing), message: length(missing) ? 'Не найдены: ' + join(', ', missing) : 'Найдены: ' + join(', ', devices) },
-    { name: 'Перехват трафика', ok: intercept, message: intercept ? 'TUN-интерфейс и таблица sing-box в nftables найдены.' : 'Требуются работающий TUN и таблица sing-box в nftables.' },
+    { name: 'Перехват трафика', ok: intercept, message: intercept ? 'TUN-интерфейс и таблица ' + firewall + ' в nftables найдены.' : 'Требуются работающий TUN и таблица ' + firewall + ' в nftables.' },
     { name: 'DNS роутера', ok: running && access(work + '/dns-ok'), message: access(work + '/dns-ok') ? 'Получен DNS-ответ через локальный dnsmasq.' : 'Нет DNS-ответа. Проверьте настройки DNS и доступ в интернет.' },
-    { name: 'HTTPS через подключение', ok: routeOk, message: routeMessage }
+    { name: native ? 'Проверка через выбранное подключение' : 'HTTPS через подключение', ok: routeOk, message: routeMessage }
 ];
 push(checks, {
     name: 'FakeIP через DNS роутера', ok: running && access(work + '/fakeip-ok'),

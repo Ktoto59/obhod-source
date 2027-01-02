@@ -10,6 +10,7 @@ STALE_AGE=/etc/obhod/route-stale-minutes
 reply() {
 	json_init
 	json_add_boolean ok "$1"
+	[ ! -s "$STATE" ] || json_add_string nativeRevision "$(jsonfilter -i "$STATE" -e '@.nativeRevision' 2>/dev/null)"
 	[ -z "$2" ] || json_add_string error "$2"
 	[ -z "$3" ] || json_add_string subscriptionRevision "$3"
 	json_dump
@@ -43,17 +44,49 @@ case "$2" in
 		;;
 	status)
 		operation recover || { reply 0 'Не удалось проверить фоновые операции.'; exit 0; }
+		# A job may finish between reading the ready flag and the final
+		# JSON response. Keep that sample busy until the next clean poll.
+		job_busy=0; apply_busy=0
+		[ ! -d /var/lock/obhod-job.lock ] || job_busy=1
+		[ "$(cat /var/lock/obhod-apply.lock/kind 2>/dev/null)" != apply ] || apply_busy=1
 		. /usr/libexec/obhod/package-lib.sh
 		manager=opkg; [ ! -f /etc/apk/world ] || manager=apk
+		if [ -e "$STATE" ]; then
+			backend=$(jsonfilter -i "$STATE" -e '@.backend' 2>/dev/null)
+			backend=${backend:-sing-box}
+		else
+			backend=$(jsonfilter -i /etc/obhod/defaults.json -e '@.backend' 2>/dev/null)
+			backend=${backend:-native}
+		fi
 		# Loading a 35 MB Go binary on every poll is expensive on small routers.
 		# Reproducible packages can have identical binary sizes and mtimes.
-		core_key=$(ucode -e '
+		keys=$(ucode -e '
 			import { stat } from "fs";
-			let core = stat("/usr/bin/sing-box");
-			if (core?.type == "file")
-				printf("%d:%d:%d:%d:%d:%d", core.dev.major, core.dev.minor,
-				       core.inode, core.size, core.mtime, core.ctime);
+			function key(path) {
+				let core = stat(path);
+				if (core?.type == "file")
+					printf("%d:%d:%d:%d:%d:%d", core.dev.major, core.dev.minor,
+					       core.inode, core.size, core.mtime, core.ctime);
+			}
+			key("/usr/bin/sing-box");
+			print("/");
+			key("/usr/bin/obhod-core");
 		')
+		core_key=${keys%/*}
+		native_key=${keys#*/}
+		native_caps=
+		if [ -n "$native_key" ]; then
+			if [ "$native_key" != "$(cat "$RUN/native-version-key" 2>/dev/null)" ] || [ ! -s "$RUN/native-capabilities" ]; then
+				cache=$(mktemp "$RUN/native-version.XXXXXX")
+				if /usr/bin/obhod-core capabilities > "$cache" 2>/dev/null &&
+					[ "$(jsonfilter -i "$cache" -e '@.ipc')" = 1 ] && [ "$(jsonfilter -i "$cache" -e '@.schema')" = 1 ] &&
+					mv "$cache" "$RUN/native-capabilities"; then
+					printf '%s\n' "$native_key" > "$RUN/native-version-key"
+				else rm -f "$cache"; fi
+			fi
+			[ "$native_key" != "$(cat "$RUN/native-version-key" 2>/dev/null)" ] || native_caps=$(cat "$RUN/native-capabilities" 2>/dev/null)
+		fi
+		[ "$backend" != native ] || core_key=
 		if [ -n "$core_key" ] && { [ "$core_key" != "$(cat "$RUN/core-version-key" 2>/dev/null)" ] || [ ! -f "$RUN/core-capabilities" ] || [ ! -s "$RUN/core-version" ]; }; then
 			cache=$(mktemp "$RUN/core-version.XXXXXX")
 			if /usr/bin/sing-box version > "$cache" 2>/dev/null; then
@@ -64,69 +97,53 @@ case "$2" in
 		fi
 		core_version=
 		[ -z "$core_key" ] || core_version=$(cat "$RUN/core-version" 2>/dev/null)
-		json_init
-		json_add_boolean running "$([ -f "$RUN/ready" ] && echo 1 || echo 0)"
-		json_add_boolean enabled "$(uci -q get obhod.main.enabled || echo 0)"
-		json_add_boolean configured "$([ -s "$STATE" ] && echo 1 || echo 0)"
-		json_add_string version "$(printf '%s\n' "$core_version" | head -n 1)"
-		json_add_string coreFlavor "$(find_core)"
-		json_add_boolean wireguard "$(printf '%s' "$core_version" | grep -q with_wireguard && echo 1 || echo 0)"
-		json_add_boolean coreBusy "$([ -d /var/lock/obhod-core.lock ] && echo 1 || echo 0)"
-		json_add_string coreAction "$(cat "$RUN/core-action" 2>/dev/null)"
-		json_add_string coreState "$(cat "$RUN/core-state" 2>/dev/null)"
-		json_add_string coreMessage "$(cat "$RUN/core-message" 2>/dev/null)"
-		app_version=$(cat /usr/share/obhod/version 2>/dev/null)
-		available_version=$(jsonfilter -i "$RUN/update-release.json" -e '@.version' 2>/dev/null)
-		json_add_string obhodVersion "$app_version"
-		json_add_boolean updateBusy "$([ -d /var/lock/obhod-update.lock ] && echo 1 || echo 0)"
-		json_add_string updateState "$(cat "$RUN/update-state" 2>/dev/null)"
-		json_add_string updateMessage "$(cat "$RUN/update-message" 2>/dev/null)"
-		json_add_string availableVersion "$available_version"
-		json_add_boolean updateAvailable "$(if [ "$available_version" != "$app_version" ] && jsonfilter -i "$RUN/update-release.json" -e '@.available' 2>/dev/null | grep -qx true; then echo 1; else echo 0; fi)"
-		service_error=$(cat "$RUN/error" 2>/dev/null)
-		[ -n "$service_error" ] || [ ! -f "$RUN/ready" ] || service_error=$(cat "$RUN/bootstrap-error" 2>/dev/null)
-		json_add_string error "$service_error"
-		json_add_boolean jobBusy "$([ -d /var/lock/obhod-job.lock ] && echo 1 || echo 0)"
+		native_status=
+		running=0; [ ! -f "$RUN/ready" ] || running=1
+		if [ "$backend" = native ]; then
+			native_version=$(jsonfilter -s "$native_caps" -e '@.version' 2>/dev/null)
+			[ -z "$native_version" ] || core_version="Obhod Native $native_version"
+			if [ "$running" = 1 ]; then
+				# A fw4 recovery in the core need not own a client slot.
+				# Serialize an idle receipt with an in-flight writer, never
+				# replay the operation or hide a persistent error. Keep
+				# progress samples fast while a client job owns a slot.
+				if [ "$job_busy$apply_busy" = 00 ]; then
+					native_status=$(/usr/bin/obhod-core status -settled 2>/dev/null) || running=0
+				else
+					native_status=$(/usr/bin/obhod-core status 2>/dev/null) || running=0
+				fi
+			fi
+		fi
+		# Keep the initial busy flags until inspect.uc checks both locks again.
+		# Only fields requiring a command or a cached capability are built here.
+		native_installed=0
+		[ -z "$native_caps" ] || native_installed=1
+		case "$native_caps" in *'"wireguard"'*) native_wg=1;; *) native_wg=0;; esac
 		native_dns=0
 		[ -z "$core_key" ] || { grep -qx dns-pool-v1 "$RUN/core-capabilities" 2>/dev/null && native_dns=1; } || true
+		[ "$backend" != native ] || native_dns=1
+		filter_ready=0
+		if [ "$backend" = native ]; then filter_ready=$running
+		elif [ -s "$RUN/dns-pool-filter.json" ] && grep -q '0100007F:0484 .* 0A ' /proc/net/tcp; then filter_ready=1; fi
+
+		json_init
+		json_add_boolean running "$running"
+		json_add_string backend "$backend"
+		legacy_installed=0
+		[ ! -x /usr/bin/sing-box ] || legacy_installed=1
+		json_add_boolean legacyInstalled "$legacy_installed"
+		json_add_boolean nativeInstalled "$native_installed"
+		json_add_boolean nativeWireguard "$native_wg"
+		json_add_string nativeStatus "$native_status"
+		json_add_boolean enabled "$(uci -q get obhod.main.enabled || echo 0)"
+		json_add_string version "$core_version"
+		if [ "$backend" = native ]; then json_add_string coreFlavor 'Obhod Native'
+		else json_add_string coreFlavor "$(find_core)"; fi
+		json_add_boolean jobBusy "$job_busy"
+		json_add_boolean applyBusy "$apply_busy"
 		json_add_boolean dnsPoolNative "$native_dns"
-		# Pre-FakeIP filtering and ordered fallback need the portable helper too.
-		json_add_boolean dnsPoolReady "$([ -f /usr/lib/ucode/socket.so ] && echo 1 || echo 0)"
-		json_add_boolean dnsFilterReady "$([ -s "$RUN/dns-pool-filter.json" ] && grep -q '0100007F:0484 .* 0A ' /proc/net/tcp && echo 1 || echo 0)"
-		json_add_string jobState "$(cat "$RUN/job-state" 2>/dev/null)"
-		json_add_string jobAction "$(cat "$RUN/job-action" 2>/dev/null)"
-		json_add_string jobMessage "$(cat "$RUN/job-message" 2>/dev/null)"
-		json_add_string subscriptionRevision "$(jsonfilter -i "$STATE" -e '@.subscriptionRevision' 2>/dev/null)"
-		json_add_string subscriptionState "$(cat "$RUN/subscription-state" 2>/dev/null)"
-		json_add_string subscriptionMessage "$(cat "$RUN/subscription-message" 2>/dev/null)"
-		json_add_string subscriptionChecked "$(cat "$RUN/subscription-checked" 2>/dev/null)"
-		json_add_string subscriptionNext "$(cat "$RUN/subscription-next" 2>/dev/null)"
-		json_add_boolean subscriptionPending "$([ -f "$RUN/subscription-pending" ] && echo 1 || echo 0)"
-		route=$(jsonfilter -i "$RUN/telemetry.json" -e '@.route' 2>/dev/null)
-		nested=0
-		if [ -n "$route" ]; then nested=1
-		else route=$(cat "$RUN/telemetry.json" 2>/dev/null); fi
-		route_field() { jsonfilter -s "$route" -e "@.$1" 2>/dev/null; }
-		delay=$(route_field delay)
-		checked=$(route_field checkedAt)
-		failed=$(route_field failedAt)
-		json_add_string routeName "$(route_field name)"
-		json_add_string routeDelay "$delay"
-		json_add_string routeCheckedAt "$checked"
-		json_add_string routeReceivedAt "$(route_field receivedAt)"
-		json_add_string routeDiagnosedAt "$(route_field diagnosedAt)"
-		json_add_string routeMaxAge "$(route_field maxAge)"
-		json_add_string routeFailedAt "$failed"
-		json_add_boolean routeHistoryUnavailable "$([ "$(route_field historyUnavailable)" = true ] && echo 1 || echo 0)"
-		if [ "$nested" = 1 ]; then
-			json_add_boolean routeKnown "$([ -n "$checked$failed" ] && echo 1 || echo 0)"
-			json_add_boolean routeOk "$([ "${delay:-0}" -gt 0 ] && [ "${failed:-0}" -le "${checked:-0}" ] && echo 1 || echo 0)"
-		else
-			json_add_boolean routeKnown "$([ "$(route_field known)" = true ] && echo 1 || echo 0)"
-			json_add_boolean routeOk "$([ "$(route_field ok)" = true ] && echo 1 || echo 0)"
-		fi
-		json_add_string routeStaleMinutes "$(cat "$STALE_AGE" 2>/dev/null)"
-		json_dump
+		json_add_boolean dnsFilterReady "$filter_ready"
+		json_dump | ucode /usr/libexec/obhod/inspect.uc status "$RUN" "$STALE_AGE" "$STATE"
 		;;
 	coreVersions)
 		. /usr/libexec/obhod/package-lib.sh
@@ -154,15 +171,29 @@ case "$2" in
 		rm -f "$data"
 		;;
 	logs)
-		ucode -e 'import {readfile} from "fs"; printf("%J\n", {text: readfile("/var/run/obhod/service.log", 32768) || ""});'
+		if [ "$(jsonfilter -i "$STATE" -e '@.backend' 2>/dev/null)" = native ]; then
+			if [ -f "$RUN/ready" ]; then
+				/usr/bin/obhod-core status -events 2>/dev/null | ucode /usr/libexec/obhod/inspect.uc native-logs
+			else printf '%s\n' '{"text":""}'; fi
+		else
+			ucode -e 'import {readfile} from "fs"; printf("%J\n", {text: readfile("/var/run/obhod/service.log", 32768) || ""});'
+		fi
 		;;
-	clearLogs) : > "$RUN/service.log"; reply 1 ;;
+	clearLogs)
+		if [ "$(jsonfilter -i "$STATE" -e '@.backend' 2>/dev/null)" = native ]; then
+			if [ -f "$RUN/ready" ] && ! /usr/bin/obhod-core clear-logs >/dev/null 2>&1; then
+				reply 0 'Ядро не подтвердило очистку журнала.'
+				exit 0
+			fi
+		else : > "$RUN/service.log"; fi
+		reply 1
+		;;
 	diagnostics)
 		if [ -s "$RUN/diagnostics.json" ]; then cat "$RUN/diagnostics.json"; else printf '{"checks":[]}\n'; fi
 		;;
 	service|diagnose)
 		if [ "$2" = diagnose ]; then action=diagnostics
-		else action=$(jsonfilter -i "$request" -e '@.action' 2>/dev/null); case "$action" in start|stop|restart|dns-prepare|subscription-refresh) ;; *) reply 0 'Недопустимое действие службы.'; exit 0 ;; esac; fi
+		else action=$(jsonfilter -i "$request" -e '@.action' 2>/dev/null); case "$action" in start|stop|restart|dns-prepare|subscription-refresh|native-rollback) ;; *) reply 0 'Недопустимое действие службы.'; exit 0 ;; esac; fi
 		if message=$(/usr/libexec/obhod/job start "$action" 2>&1); then reply 1
 		else reply 0 "$message"; fi
 		;;
@@ -178,10 +209,14 @@ case "$2" in
 		;;
 	installCore)
 		profile=$(jsonfilter -i "$request" -e '@.profile' 2>/dev/null)
-		case "$profile" in lite|full) ;; *) reply 0 'Выберите допустимый набор протоколов.'; exit 0 ;; esac
+		case "$profile" in lite|full|native) ;; *) reply 0 'Выберите допустимый набор протоколов.'; exit 0 ;; esac
 		version=$(jsonfilter -i "$request" -e '@.version' 2>/dev/null)
 		[ -n "$version" ] || version=auto
-		ucode /usr/libexec/obhod/core-select.uc /usr/share/obhod/core-catalog.json '' '' validate '' "$version" || { reply 0 'Неизвестная версия ядра или некорректный каталог.'; exit 0; }
+		if [ "$profile" = native ]; then
+			[ "$version" = auto ] || { reply 0 'Версия Native определяется выпуском Обхода.'; exit 0; }
+		else
+			ucode /usr/libexec/obhod/core-select.uc /usr/share/obhod/core-catalog.json '' '' validate '' "$version" || { reply 0 'Неизвестная версия ядра или некорректный каталог.'; exit 0; }
+		fi
 		if message=$(/usr/libexec/obhod/core-install start "$profile" "$version" 2>&1); then reply 1
 		else reply 0 "$message"; fi
 		;;
@@ -219,7 +254,7 @@ case "$2" in
 		;;
 	apply|start|stop)
 		# Serialize configuration writes and start/stop operations from all sessions.
-		token=$(operation acquire apply '' "$$") || { reply 0 'Другая операция ещё выполняется.'; exit 0; }
+		token=$(operation acquire apply '' "$$" "$2") || { reply 0 'Другая операция ещё выполняется.'; exit 0; }
 		candidate=
 		stamped=
 		trap 'rm -f "$request" "$candidate" "$stamped"; operation release apply "$token" "$$"' EXIT
@@ -278,7 +313,7 @@ case "$2" in
 		fi
 		# Reapplying an identical profile must not tear down active connections,
 		# restart dnsmasq or rewrite flash. Explicit restart remains available.
-		if [ -s "$STATE" ] && [ -s "$RUN/prepared.sha" ] &&
+		if [ "$(jsonfilter -i "$candidate" -e '@.backend' 2>/dev/null)" != native ] && [ -s "$STATE" ] && [ -s "$RUN/prepared.sha" ] &&
 			sha256sum -c "$RUN/prepared.sha" >/dev/null 2>&1 &&
 			ucode /usr/libexec/obhod/settings-equal.uc "$STATE" "$candidate" &&
 			{ { [ -f "$RUN/ready" ] && [ "$(uci -q get obhod.main.enabled)" = 1 ] &&

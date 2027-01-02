@@ -10,10 +10,14 @@ operation() { ucode "$BASE/operation.uc" "$@"; }
 . "$BASE/package-lib.sh"
 die() { printf 'Ошибка: %s\n' "$*" >&2; exit 1; }
 profile=${2:-}
-case "$profile" in lite|full|remove) ;; *) die 'Выберите lite, full или remove.' ;; esac
+case "$profile" in lite|full|native|remove) ;; *) die 'Выберите lite, full, native или remove.' ;; esac
 compat_requested=${4:-auto}
 [ "$1" != start ] || compat_requested=${3:-auto}
-ucode "$BASE/core-select.uc" /usr/share/obhod/core-catalog.json '' '' validate '' "$compat_requested" || die 'Неизвестная версия ядра или некорректный каталог.'
+if [ "$profile" = native ]; then
+	[ "$compat_requested" = auto ] || die 'Недопустимая версия Native.'
+else
+	ucode "$BASE/core-select.uc" /usr/share/obhod/core-catalog.json '' '' validate '' "$compat_requested" || die 'Неизвестная версия ядра или некорректный каталог.'
+fi
 mkdir -p "$RUN"; chmod 700 "$RUN"
 case "$1" in
 	start)
@@ -83,6 +87,21 @@ printf '%s\n' "$work" > "$LOCK/work"
 planner="$BASE/installer-plan.uc"
 read_resources
 [ "$tmp_free" -ge 1024 ] || die 'В /tmp осталось менее 1 МБ.'
+if [ "$profile" = native ]; then
+	[ "$(uci -q get obhod.main.enabled)" != 1 ] && [ ! -f "$RUN/run-pid" ] || die 'Перед установкой выключите Обход.'
+	. "$BASE/native-package.sh"
+	native_catalog=/usr/share/obhod/native-packages.tsv
+	select_native_package full
+	installed_bytes=$native_installed_bytes
+	download_bytes=$native_bytes
+	check_budget
+	printf 'Устанавливаем Obhod Native…\n' > "$RUN/core-message"
+	prepare_native_package
+	install_native_package
+	result=done
+	message='Native установлен. Сохраните выбор в разделе «Протоколы».'
+	exit 0
+fi
 . "$BASE/core-compat.sh"
 compat_catalog=/usr/share/obhod/core-catalog.json
 compat_selector="$BASE/core-select.uc"

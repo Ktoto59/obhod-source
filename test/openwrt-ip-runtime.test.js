@@ -34,7 +34,7 @@ test('selected IP supports server-first TCP without the old sniff delay', { skip
     profile.routing.activeTunnelId = profile.tunnels[0].id;
     profile.routing.localLists = [{ id: 'ip', name: 'IP', enabled: true, domains: [], cidrs: ['192.0.2.0/24'] }];
     const config = generateRouterConfig(profile); config.experimental = {}; config.log = { level: 'fatal' };
-    config.inbounds = [{ type: 'direct', tag: 'fixture', listen: '127.0.0.1', listen_port: port, override_address: '192.0.2.55', override_port: targetPort }];
+    config.inbounds = [{ type: 'direct', network: 'tcp', tag: 'fixture', listen: '127.0.0.1', listen_port: port, override_address: '192.0.2.55', override_port: targetPort }];
     if (legacy) {
       const sniff = config.route.rules.findIndex(r => r.action === 'sniff');
       const ipRules = config.route.rules.slice(0, sniff).filter(r => r.ip_cidr || r.ip_is_private);
@@ -47,6 +47,7 @@ test('selected IP supports server-first TCP without the old sniff delay', { skip
     let errors = '';
     const child = spawn(binary, ['run', '-c', file], { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
     child.stderr.on('data', data => { errors += data; });
+    await once(child, 'spawn');
     try {
       let ready = false;
       for (let attempt = 0; attempt < 200 && !ready; attempt++) {
@@ -58,7 +59,11 @@ test('selected IP supports server-first TCP without the old sniff delay', { skip
       const started = Date.now(), socket = net.connect(port, '127.0.0.1'); socket.setTimeout(4000, () => socket.destroy(new Error('No server greeting')));
       try { const [data] = await once(socket, 'data'); assert.equal(data.toString(), 'HELLO'); return Date.now() - started; }
       finally { socket.destroy(); }
-    } finally { const exited = once(child, 'exit'); child.kill(); await exited; }
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) {
+        const exited = once(child, 'exit'); child.kill(); await exited;
+      }
+    }
   }
   try {
     const before = await exercise(true), after = await exercise(false);

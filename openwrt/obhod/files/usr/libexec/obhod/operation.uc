@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // Short atomic transitions only. No supervisor, polling loop or long-held lock.
-import { open, fdopen, readfile, writefile, mkdir, rmdir, unlink, lsdir, popen } from 'fs';
+import { open, fdopen, readfile, writefile, mkdir, rmdir, unlink, lsdir, popen, lstat } from 'fs';
 const RUN = '/var/run/obhod/', GLOBAL = '/var/lock/obhod-apply.lock';
-let guard = open('/var/lock/obhod-operations.guard', 'a');
-if (!guard || !guard.lock('x')) die('Cannot lock operation state');
+function lockGuard() {
+    let fd = open('/var/lock/obhod-operations.guard', 'a');
+    if (!fd || !fd.lock('x')) die('Cannot lock operation state');
+    return fd;
+}
+let guard = lockGuard();
 let kinds = ['core', 'update', 'job', 'apply'];
 function path(kind) { return kind == 'apply' ? GLOBAL : '/var/lock/obhod-' + kind + '.lock'; }
 function get(dir, name) { return trim(readfile(dir + '/' + name) || ''); }
@@ -70,7 +74,7 @@ function recover() {
         if (packagesBusy()) continue;
         put(dir, 'phase', 'recovering');
         result(kind, 'error', 'Операция прервана или не запустилась. Проверьте память, состояние службы и пакетов; повторите попытку.');
-        if (kind == 'apply') put(RUN, 'error', 'Применение настроек прервано. Проверьте состояние службы и повторите операцию.');
+        if (kind == 'apply') put(RUN, 'error', 'Нет подтверждения операции. Проверьте состояние службы и сохранённые настройки перед повтором.');
         let work = get(dir, 'work');
         let expected = kind == 'update' ? /^\/tmp\/obhod-update\.[a-zA-Z0-9]+$/ :
             kind == 'core' ? /^\/tmp\/obhod-core\.[a-zA-Z0-9]+$/ : /^\/var\/run\/obhod\/diagnostics\.[a-zA-Z0-9]+$/;
@@ -79,12 +83,50 @@ function recover() {
         release(kind);
     }
 }
+// A stop or explicit service reload may wait for the scheduled list
+// check already in progress. Keep the worker free to claim and release
+// its lease. A busy reply must never leave a command queued.
+function monotonicMs() {
+    let stamp = clock(true);
+    return stamp[0] * 1000 + stamp[1] / 1000000;
+}
+function waitForCheck() {
+    if (get(GLOBAL, 'kind') != 'job') return;
+    let job = path('job'), owner = get(GLOBAL, 'token');
+    if (!owner || get(job, 'token') != owner || get(job, 'kind') != 'scheduled-lists') return;
+
+    let deadline = monotonicMs() + 4000;
+    guard.close();
+    while (get(GLOBAL, 'token') == owner && monotonicMs() < deadline) sleep(50);
+    // Unlocked observations are only a wakeup hint. Acquisition and
+    // recovery below always use the current owner under the same guard.
+    guard = lockGuard();
+}
 let action = ARGV[0], kind = ARGV[1];
+// Serialize procd's new owner with the post-SIGKILL drain. Never delete
+// a replacement worker's files or follow a link masquerading as a FIFO.
+if (action == 'begin-worker' || action == 'retire-worker') {
+    let owner = kind, marker = RUN + 'run-pid';
+    if (!match(owner || '', /^[1-9][0-9]*$/)) exit(1);
+    if (action == 'begin-worker') {
+        if (lstat(RUN + 'ready') && !unlink(RUN + 'ready')) exit(1);
+        if (writefile(marker, owner + '\n') == null) exit(1);
+        exit(0);
+    }
+    if (trim(readfile(marker) || '') != owner || alive(owner, '')) exit(0);
+    for (let name in ['ready.pending.' + owner, 'ready', 'log.pipe', 'run-pid']) {
+        let file = RUN + name, info = lstat(file);
+        if (info?.type == (name == 'log.pipe' ? 'fifo' : 'file') && !unlink(file)) exit(1);
+    }
+    exit(0);
+}
 if (action == 'alive') exit(alive(kind, '') ? 0 : 1);
 if (action == 'recover') { recover(); exit(0); }
 if (index(kinds, kind) < 0) die('Invalid operation');
 let dir = path(kind), token = ARGV[2], pid = ARGV[3];
 if (action == 'acquire') {
+    if ((kind == 'apply' && (ARGV[4] == 'stop' || ARGV[4] == 'reload')) ||
+        (kind == 'job' && ARGV[4] == 'stop')) waitForCheck();
     recover();
     if (lsdir(GLOBAL) != null || lsdir(dir) != null) exit(1);
     if (!mkdir(GLOBAL, 0700)) exit(1);
@@ -93,6 +135,8 @@ if (action == 'acquire') {
     put(GLOBAL, 'started', time()); put(GLOBAL, 'kind', kind); put(GLOBAL, 'token', token);
     put(dir, 'started', time()); put(dir, 'token', token);
     put(dir, 'pid', pid); put(dir, 'birth', birth(pid).start);
+    if (kind == 'job' && ARGV[4] == 'native-lists' && ARGV[5] == 'scheduled')
+        put(dir, 'kind', 'scheduled-lists');
     put(dir, 'phase', kind == 'apply' ? 'running' : 'pending');
     print(token, '\n'); exit(0);
 }

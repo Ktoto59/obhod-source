@@ -1,0 +1,18 @@
+{
+  "name": "Obhod Native Core",
+  "version": "0.2.0-experimental",
+  "build": "0.2.0-exp.8",
+  "kind": "external-process",
+  "licenseExpression": "GPL-3.0-or-later",
+  "sourceRepository": "https://github.com/Ktoto59/obhod-source",
+  "revision": "d2d229a30c9a3e3f952e05171dbf9b50e93fbc15",
+  "sourceTree": "d609890b3bc9a44d6349ceef7354558e63679da9",
+  "releaseSourceName": "obhod-core-0.2.0-experimental-source.tar.gz",
+  "buildInstructions": "docs/native-core/INTEGRATION.md",
+  "releaseSourceSha256": "e43213e39d6271d08506029b40f5f348972bf73754f303db764570de675b409f",
+  "toolchain": "go1.26.10",
+  "windows-amd64": {
+    "full": "3f82b37f4dcf11f8e92e16070252c3c17d99cb7e3fa2d60ea72de86ee122f384",
+    "proxy": "e0583fb0305046576abe06241954d56f2d7d68fc4af5a1c7ab20f89d2e469064"
+  }
+}

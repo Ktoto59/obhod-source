@@ -1,0 +1,16 @@
+84b4932c86a25cc56a2bb32d0180f4b7f63d9b886126e4c989b4fee87d7abf7e  24.10.4/kmod-nf-socket_6.6.110-r1_aarch64_generic.ipk
+cd152e263616fac71d7db95e239cf8a33469fd6c348aa2df12e5f94362651e71  24.10.4/kmod-nf-tproxy_6.6.110-r1_aarch64_generic.ipk
+5cff23c543ac1aeaf1d79b370b8f7ee3f02eeea69acf384e79774d5772e0874e  24.10.4/kmod-nfnetlink-queue_6.6.110-r1_aarch64_generic.ipk
+5cc9d5abc01d1915c9a0cc07e55ce3e63667d52321bfe0c1eaa5a6c2e58ad89e  24.10.4/kmod-nft-queue_6.6.110-r1_aarch64_generic.ipk
+674fc03323aabb4251f455d4871e77b8a2b69103d3ce6a0f5309cf8b9bab3afb  24.10.4/kmod-nft-socket_6.6.110-r1_aarch64_generic.ipk
+b5c5f44ff8ce17a2ea4f793593e3ceee065255c9012ccd253a903d6edc0f65c5  24.10.4/kmod-nft-tproxy_6.6.110-r1_aarch64_generic.ipk
+ae42e1ca72fcca482a485c415d3f058284f247d16c25303f89e5d2a9859c296e  24.10.4/kmod-tun_6.6.110-r1_aarch64_generic.ipk
+5404406f218028da96b2b2f55cdd7900cb191ac3148f5ee6fd043b0353dfbc09  25.12.6/kmod-nf-socket-6.12.112-r1.apk
+96f4c32f99176865b7b8047e26c189f72b3fd2c765723e8c7c6d753911652ded  25.12.6/kmod-nf-tproxy-6.12.112-r1.apk
+074f7d57d09dd82ea604ecf8a166f554466af4190f04be3d24171a2dbc8597aa  25.12.6/kmod-nfnetlink-queue-6.12.112-r1.apk
+2f698a26ce7db1e086a3bda1f066b1d848ad7526bb4cc7be1012321a2967008c  25.12.6/kmod-nft-queue-6.12.112-r1.apk
+82cce25c3a008cf5e7c5fdef1a9bc406e2259cc92ba8dfba9910576e574339a0  25.12.6/kmod-nft-socket-6.12.112-r1.apk
+4e44f171dc764cdb18e875bbcb5a615a5350179e4b0e9a85065caabe51dd3ef5  25.12.6/kmod-nft-tproxy-6.12.112-r1.apk
+cf50e6c6a97f086810871daefae92cf18b0f3bc0da89550abd9c6e9887eab7ab  25.12.6/kmod-tun-6.12.112-r1.apk
+0dc5037c6af17342d6a7101be55e3f1d94cf1758e5b554c39409a0fcea287185  24.10.4/ucode-mod-socket_2025.07.18~3f64c808-r2_aarch64_generic.ipk
+f1534a50eb0d24beef0ff8cf43b566afcab7c2c8a40b95bf782b2d80e2130c3c  25.12.6/ucode-mod-socket-2026.07.09~b885dd0f-r5.apk

@@ -45,13 +45,11 @@ test('filtering applies to both selected domains and rule sets in single and poo
   }
 });
 
-test('filter helper reserves its loopback ports only when custom DNS is enabled', () => {
+test('filter helper reserves its loopback ports for both default and custom DNS', () => {
   for (const port of [1156, 12065, 12066]) {
     const value = profile(); value.routing.listenPort = port;
     assert.throws(() => generateRouterConfig(value), /проверкой DNS/);
     value.routing.dnsResolverEnabled = false;
-    const config = generateRouterConfig(value);
-    assert.ok(!config.inbounds.some(i => i.tag.startsWith('dns-filter-')));
-    assert.ok(!config.dns.servers.some(s => s.tag === 'filtered-fake-dns'));
+    assert.throws(() => generateRouterConfig(value), /проверкой DNS/);
   }
 });

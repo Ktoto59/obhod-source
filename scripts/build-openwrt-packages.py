@@ -17,9 +17,9 @@ import tarfile
 import tempfile
 
 ROOT = Path(__file__).resolve().parent.parent
-VERSION = '0.1.21'
+VERSION = '0.1.22'
 DEPS = ['firewall4', 'kmod-tun', 'kmod-nft-tproxy', 'kmod-nft-queue',
-        'uclient-fetch', 'ca-bundle', 'jshn', 'jsonfilter', 'rpcd', 'rpcd-mod-file', 'ucode', 'ucode-mod-fs']
+        'uclient-fetch', 'ca-bundle', 'jshn', 'jsonfilter', 'rpcd', 'rpcd-mod-file', 'ucode', 'ucode-mod-fs', 'ucode-mod-socket']
 POST = '''#!/bin/sh
 [ -n "$IPKG_INSTROOT" ] && exit 0
 /etc/init.d/obhod enable
@@ -60,6 +60,7 @@ def source_files(package):
                     mode = 0o600
                 result[name] = (source.read_bytes().replace(b'\r\n', b'\n'), mode)
     result[f'usr/share/{package}/LICENSE'] = ((ROOT / 'LICENSE').read_bytes(), 0o644)
+    result[f'usr/share/{package}/NOTICE'] = ((ROOT / 'NOTICE').read_bytes(), 0o644)
     return result
 
 
@@ -139,12 +140,14 @@ def main():
                          (ROOT / 'openwrt/obhod/files/usr/libexec/obhod/core-select.uc', 'core-select.uc'),
                          (ROOT / 'openwrt/obhod/files/usr/libexec/obhod/core-opkg.uc', 'core-opkg.uc'),
                          (ROOT / 'openwrt/obhod/files/usr/share/obhod/core-catalog.json', 'core-catalog.json'),
+                         (ROOT / 'openwrt/obhod/files/usr/libexec/obhod/native-package.sh', 'native-package.sh'),
+                         (ROOT / 'openwrt/obhod/files/usr/share/obhod/native-packages.tsv', 'native-packages.tsv'),
                          (ROOT / 'openwrt/presets.tsv', 'presets.tsv'), (ROOT / 'openwrt/README.md', 'README.md'),
                          (ROOT / f'openwrt/release-notes/openwrt-{VERSION}.md', 'RELEASE-NOTES.md'),
                          (ROOT / 'LICENSE', 'LICENSE'), (ROOT / 'NOTICE', 'NOTICE')]:
         shutil.copyfile(source, destination / name)
     names = [f'obhod_{VERSION}-1_all.ipk', f'luci-app-obhod_{VERSION}-1_all.ipk',
-             f'obhod-{VERSION}-r1.apk', f'luci-app-obhod-{VERSION}-r1.apk', 'install.sh', 'installer-plan.uc', 'package-lib.sh', 'core-compat.sh', 'core-select.uc', 'core-opkg.uc', 'core-catalog.json', 'presets.tsv', 'README.md', 'RELEASE-NOTES.md', 'LICENSE', 'NOTICE']
+             f'obhod-{VERSION}-r1.apk', f'luci-app-obhod-{VERSION}-r1.apk', 'install.sh', 'installer-plan.uc', 'package-lib.sh', 'core-compat.sh', 'core-select.uc', 'core-opkg.uc', 'core-catalog.json', 'native-package.sh', 'native-packages.tsv', 'presets.tsv', 'README.md', 'RELEASE-NOTES.md', 'LICENSE', 'NOTICE']
     (destination / 'SHA256SUMS').write_text(''.join(hashlib.sha256((destination / name).read_bytes()).hexdigest() + '  ' + name + '\n' for name in names))
     archive_files = {name: ((destination / name).read_bytes(), 0o755 if name == 'install.sh' else 0o644) for name in names + ['SHA256SUMS']}
     (destination / f'obhod-openwrt-{VERSION}.tar.gz').write_bytes(tar_bytes(archive_files))

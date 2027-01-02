@@ -13,26 +13,26 @@ function profile() {
   p.routing.localLists = [{ id: 'test', name: 'Test', enabled: true, domains: ['selected.example'], cidrs: [] }];
   return p;
 }
-const options = { dnsPoolMode: 'parallel', dnsUpstreams: ['https://1.1.1.1/dns-query', 'tls://dns.google'], dnsBootstrapServers: ['8.8.8.8', '1.1.1.1'] };
+const options = { dnsPoolMode: 'parallel', dnsUpstreams: ['https://1.1.1.1/dns-query', 'tls://dns.google'] };
 
 test('DNS pool accepts mixed transports, custom ports, IPv6 and provider DoH paths', () => {
-  assert.deepEqual(parseUpstream('1.1.1.1'), { protocol: 'udp', server: '1.1.1.1', port: 53, path: '' });
+  assert.throws(() => parseUpstream('1.1.1.1'));
   assert.deepEqual(parseUpstream('https://resolver.example:8443/p2?profile=example'), { protocol: 'https', server: 'resolver.example', port: 8443, path: '/p2?profile=example' });
   assert.equal(parseUpstream('tls://dns.example').port, 853);
-  assert.equal(parseUpstream('udp://dns.example').port, 53);
-  assert.throws(() => parseUpstream('dns.example'), /укажите протокол/);
-  assert.equal(parseUpstream('tcp://192.0.2.10:5353').port, 5353);
-  assert.equal(parseUpstream('2606:4700:4700::1111').server, '2606:4700:4700::1111');
+  assert.throws(() => parseUpstream('udp://dns.example'));
+  assert.throws(() => parseUpstream('dns.example'), /tls/);
+  assert.throws(() => parseUpstream('tcp://192.0.2.10:5353'));
+  assert.equal(parseUpstream('tls://[2606:4700:4700::1111]').server, '2606:4700:4700::1111');
 });
 
 test('DNS pool rejects invalid endpoints, credentials, loops and duplicate-only groups', () => {
   for (const value of ['https://user:secret@resolver.example/dns-query', 'file:///etc/passwd', 'tls://dns.example/path', 'udp://127.0.0.1:1053', 'tcp://127.0.0.1:12053', 'udp://127.0.0.1:1156', 'udp://127.0.0.1:12065', 'tcp://127.0.0.1:12066', 'https://resolver.example/#token', 'udp://192.0.2.1:0']) {
     assert.throws(() => parseUpstream(value));
   }
-  assert.throws(() => normalizeDnsPool({ ...options, dnsUpstreams: ['1.1.1.1', 'udp://1.1.1.1:53'] }, profile().routing), /двух/);
-  assert.throws(() => normalizeDnsPool({ ...options, dnsBootstrapServers: ['dns.example'] }, profile().routing), /IP/);
-  assert.throws(() => normalizeDnsPool({ ...options, dnsBootstrapServers: ['::ffff:127.0.0.1'] }, profile().routing), /IP/);
-  assert.throws(() => normalizeDnsPool({ ...options, dnsUpstreams: Array.from({ length: 5 }, (_, i) => `192.0.2.${i + 1}`) }, profile().routing), /четырёх/);
+  assert.throws(() => normalizeDnsPool({ ...options, dnsUpstreams: ['https://1.1.1.1', 'https://1.1.1.1:443/dns-query'] }, profile().routing), /двух/);
+  assert.throws(() => generateRouterConfig(profile(), { ...options, bootstrapDoH: ['dns.example'] }), /Bootstrap DoH/);
+  assert.throws(() => generateRouterConfig(profile(), { ...options, bootstrapDoH: ['::ffff:127.0.0.1'] }), /Bootstrap DoH/);
+  assert.throws(() => normalizeDnsPool({ ...options, dnsUpstreams: Array.from({ length: 5 }, (_, i) => `https://192.0.2.${i + 1}`) }, profile().routing), /четырёх/);
 });
 
 test('DNS pool keeps real proxy DNS on the selected route and bootstrap outside it', () => {

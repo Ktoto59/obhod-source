@@ -3,17 +3,20 @@
 umask 077
 RUN=/var/run/obhod
 child=
-monitor=
 log_pid=
-rm -f "$RUN/ready"
-printf '%s\n' "$$" > "$RUN/run-pid"
+publisher=
+ucode /usr/libexec/obhod/operation.uc begin-worker "$$" || exit 1
+rm -f "$RUN"/ready.pending.[0-9]*
 cleanup() {
-	rm -f "$RUN/ready"
-	[ -z "$monitor" ] || kill "$monitor" 2>/dev/null
+	exec 6>&-
+	# Cancel the rename before removing any marker already published.
+	# procd's TERM budget must reach the core even if DNS is blocked.
+	rm -f "$RUN/ready.pending.$$" "$RUN/ready"
+	[ -z "$child" ] || kill "$child" 2>/dev/null
+	[ -z "$publisher" ] || wait "$publisher" 2>/dev/null
+	[ -z "$child" ] || wait "$child" 2>/dev/null
 	/usr/libexec/obhod/dns restore-unless-held
-	[ -z "$child" ] || { kill "$child" 2>/dev/null; wait "$child" 2>/dev/null; }
 	[ -z "$log_pid" ] || wait "$log_pid" 2>/dev/null
-	[ -z "$monitor" ] || wait "$monitor" 2>/dev/null
 	rm -f "$RUN/log.pipe"
 	[ "$(cat "$RUN/run-pid" 2>/dev/null)" != "$$" ] || rm -f "$RUN/run-pid"
 }
@@ -29,6 +32,9 @@ if [ "$(jsonfilter -i /etc/obhod/settings.json -e '@.options.strictDns')" = true
 	/usr/libexec/obhod/dns hold || exit 1
 fi
 /usr/libexec/obhod/dns guard "$$" || exit 1
+# This worker has installed its guard. Only dns ready may commit this
+# token, after every required socket has started accepting connections.
+: > "$RUN/ready.pending.$$" || exit 1
 if [ "$(jsonfilter -i /etc/obhod/settings.json -e '@.options.manageDns')" != false ]; then
 	/usr/libexec/obhod/dns hold && /usr/libexec/obhod/dns apply "$$" || {
 		printf '%s\n' 'Не удалось переключить dnsmasq на шифрованный DNS Обхода.' > "$RUN/error"
@@ -36,9 +42,6 @@ if [ "$(jsonfilter -i /etc/obhod/settings.json -e '@.options.manageDns')" != fal
 	}
 fi
 rm -f "$RUN/log.pipe" "$RUN/telemetry.json"
-mkfifo -m 600 "$RUN/log.pipe" || exit 1
-ucode /usr/libexec/obhod/log.uc < "$RUN/log.pipe" &
-log_pid=$!
 attempt=0
 ports=$(jsonfilter -i "$RUN/bootstrap.json" -e '@.inbounds[*].listen_port')
 while [ "$attempt" -lt 5 ]; do
@@ -55,8 +58,16 @@ if [ "${listening:-0}" != 1 ]; then
 	printf '%s\n' 'Не удалось запустить локальные слушатели Bootstrap DoH.' > "$RUN/error"
 	exit 1
 fi
-/usr/bin/sing-box run -c "$RUN/config.json" > "$RUN/log.pipe" 2>&1 &
+# Open the log only once bootstrap is ready. Keep both ends alive during
+# fork and redirect so a stop between reader and writer cannot strand a
+# blocking open. Neither program inherits the temporary descriptor.
+mkfifo -m 600 "$RUN/log.pipe" || exit 1
+exec 6<> "$RUN/log.pipe" || exit 1
+ucode /usr/libexec/obhod/log.uc < "$RUN/log.pipe" 6>&- &
+log_pid=$!
+/usr/bin/sing-box run -c "$RUN/config.json" > "$RUN/log.pipe" 2>&1 6>&- &
 child=$!
+exec 6>&-
 attempt=0
 startup_wait=10
 # The experimental core bounds cold URLTest rule downloads to 16 seconds.
@@ -78,12 +89,16 @@ while [ "$attempt" -lt "$startup_wait" ]; do
 	attempt=$((attempt + 1))
 done
 [ "$attempt" -lt "$startup_wait" ] || exit 1
-/usr/libexec/obhod/dns ready "$$" || {
+# ash defers a trap while waiting for a foreground command. An interruptible
+# wait lets cleanup signal sing-box before draining the DNS transaction.
+/usr/libexec/obhod/dns ready "$$" pending &
+publisher=$!
+wait "$publisher" || {
 	printf '%s\n' 'Не удалось настроить DNS. Проверьте dnsmasq и сохранённую копию DNS.' > "$RUN/error"
 	exit 1
 }
-/usr/libexec/obhod/monitor "$child" &
-monitor=$!
+publisher=
 wait "$child"
 result=$?
+child=
 exit "$result"

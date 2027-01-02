@@ -1,6 +1,6 @@
 {
   "name": "obhod",
-  "version": "0.18.0",
+  "version": "0.20.0",
   "description": "Выборочная маршрутизация для Windows и OpenWrt",
   "author": "Obhod contributors",
   "license": "Apache-2.0",
@@ -18,9 +18,10 @@
     "test": "node scripts/check-compliance.js && node scripts/generate-npm-notices.js --check && node --test",
     "license:check": "node scripts/check-compliance.js --require-runtime && node scripts/generate-npm-notices.js --check",
     "licenses:update": "node scripts/generate-npm-notices.js",
-    "prebuild": "npm run license:check",
+    "native:prepare": "node scripts/prepare-native-runtime.js",
+    "prebuild": "npm run license:check && npm run native:prepare",
     "build": "electron-builder --win portable",
-    "prebuild:installer": "npm run license:check",
+    "prebuild:installer": "npm run license:check && npm run native:prepare",
     "build:installer": "electron-builder --win nsis"
   },
   "devDependencies": {
@@ -32,6 +33,7 @@
     "appId": "ru.obhod.desktop",
     "productName": "Обход",
     "asar": true,
+    "afterPack": "./scripts/check-windows-package.js",
     "directories": {
       "output": "release",
       "buildResources": "windows/build"
@@ -50,7 +52,8 @@
       "legal/**/*",
       "windows/docs/BUILDING_RUNTIME.md",
       "windows/docs/BACKUPS.md",
-      "docs/LICENSING.md"
+      "docs/LICENSING.md",
+      "docs/native-core/INTEGRATION.md"
     ],
     "publish": [
       {
@@ -65,7 +68,14 @@
         "from": "windows/runtime",
         "to": "runtime",
         "filter": [
-          "sing-box.exe"
+          "sing-box.exe",
+          "obhod-core.exe",
+          "obhod-core-proxy.exe",
+          "native-licenses/COPYING",
+          "native-licenses/NOTICE",
+          "native-licenses/THIRD-PARTY.txt",
+          "native-licenses/WINTUN-LICENSE.txt",
+          "native-licenses/modules.json"
         ]
       }
     ],

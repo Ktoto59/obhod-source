@@ -6,10 +6,10 @@ RUN=/var/run/obhod
 LOCK=/var/lock/obhod-job.lock
 operation() { ucode /usr/libexec/obhod/operation.uc "$@"; }
 action=${2:-}
-case "$action" in start|stop|restart|diagnostics|dns-prepare|subscription-refresh) ;; *) echo 'Недопустимая операция.' >&2; exit 1 ;; esac
+case "$action" in start|stop|restart|diagnostics|dns-prepare|subscription-refresh|native-lists|native-rollback) ;; *) echo 'Недопустимая операция.' >&2; exit 1 ;; esac
 mkdir -p "$RUN"; chmod 700 "$RUN"
 if [ "$1" = start ]; then
-    token=$(operation acquire job '' "$$") || { echo 'Другая операция Обхода ещё выполняется.' >&2; exit 1; }
+    token=$(operation acquire job '' "$$" "$action" "${3:-}") || { echo 'Другая операция Обхода ещё выполняется.' >&2; exit 1; }
     trap 'operation release job "$token" "$$" error "Не удалось запустить фоновую операцию. Повторите попытку."' EXIT
     printf '%s\n' "$action" > "$RUN/job-action"
     printf 'running\n' > "$RUN/job-state"
@@ -39,6 +39,12 @@ finish() {
 }
 trap finish EXIT
 trap 'exit 130' INT TERM
+if [ "$action" = native-lists ] || [ "$action" = native-rollback ]; then
+    op=due
+    [ "$action" != native-rollback ] || op=rollback
+    if message=$(/usr/libexec/obhod/native "$op"); then result=done; message='Настройки Native проверены.'; fi
+    exit 0
+fi
 if [ "$action" = subscription-refresh ]; then
     work=$(mktemp -d "$RUN/diagnostics.XXXXXX")
     printf '%s\n' "$work" > "$LOCK/work"
@@ -68,18 +74,27 @@ fi
 work=$(mktemp -d "$RUN/diagnostics.XXXXXX")
 printf '%s\n' "$work" > "$LOCK/work"
 printf 'Проверяем конфигурацию, DNS и выбранный маршрут…\n' > "$RUN/job-message"
-if [ -f "$RUN/ready" ]; then
+backend=$(jsonfilter -i /etc/obhod/settings.json -e '@.backend' 2>/dev/null || true)
+if [ "$backend" = native ]; then
+    if /usr/bin/obhod-core router -action check >/dev/null 2>&1; then touch "$work/config-ok"; fi
+elif [ -f "$RUN/ready" ]; then
     /usr/bin/sing-box check -c "$RUN/config.json" >/dev/null 2>&1 && touch "$work/config-ok"
 elif /usr/libexec/obhod/prepare-config validate /etc/obhod/settings.json > "$work/config-error"; then
     touch "$work/config-ok"
 fi
 if [ -f "$RUN/ready" ]; then
-    nft list table inet sing-box >/dev/null 2>&1 && touch "$work/firewall-ok" || true
-    if [ -s "$RUN/dns-pool-filter.json" ] &&
+    if [ "$backend" = native ]; then
+        nft -t list table inet obhod_native 2>/dev/null | grep -q 'chain owner_' && touch "$work/firewall-ok" || true
+        /usr/bin/obhod-core status | ucode /usr/libexec/obhod/inspect.uc native > "$work/route" || true
+        if [ -f "$work/config-ok" ] && grep -q '0100007F:041D .* 0A ' /proc/net/tcp; then touch "$work/dns-filter-ok"; fi
+    else
+      nft list table inet sing-box >/dev/null 2>&1 && touch "$work/firewall-ok" || true
+      if [ -s "$RUN/dns-pool-filter.json" ] &&
         grep -q '0100007F:0484 .* 0A ' /proc/net/tcp &&
         grep -q '0100007F:2F21 .* 0A ' /proc/net/tcp &&
         grep -q '0100007F:2F22 .* 0A ' /proc/net/tcp; then
-        touch "$work/dns-filter-ok"
+          touch "$work/dns-filter-ok"
+      fi
     fi
     nslookup -timeout=3 example.org 127.0.0.1 > "$work/dns" 2>/dev/null &
     child=$!
@@ -91,7 +106,7 @@ if [ -f "$RUN/ready" ]; then
         (sleep 5; kill "$child" 2>/dev/null) & timer=$!
         if wait "$child" && grep -Eq '198\.(18|19)\.[0-9]+\.[0-9]+' "$work/fakeip"; then touch "$work/fakeip-ok"; fi
         kill "$timer" 2>/dev/null || true; wait "$timer" 2>/dev/null || true
-    /usr/libexec/obhod/monitor diagnose "$work/route" || true
+    [ "$backend" = native ] || /usr/libexec/obhod/monitor diagnose "$work/route" || true
 fi
 ucode /usr/libexec/obhod/diagnostics.uc "$work" > "$work/result"
 mv "$work/result" "$RUN/diagnostics.json"

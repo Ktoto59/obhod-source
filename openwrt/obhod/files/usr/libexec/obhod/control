@@ -6,6 +6,7 @@ umask 077
 STATE=/etc/obhod/settings.json
 RUN=/var/run/obhod
 operation() { ucode /usr/libexec/obhod/operation.uc "$@"; }
+is_native() { [ "$(jsonfilter -i "$STATE" -e '@.backend' 2>/dev/null)" = native ]; }
 
 error() {
 	printf '%s\n' "$1" > "$RUN/error"
@@ -18,6 +19,20 @@ prepare() {
 	chmod 700 "$RUN" /etc/obhod
 	rm -f "$RUN/ready" "$RUN/error" "$RUN/bootstrap-error"
 	[ -s "$STATE" ] || { error 'Сначала добавьте подключение в LuCI.'; return 1; }
+	backend=$(jsonfilter -i "$STATE" -e '@.backend' 2>/dev/null)
+	case "$backend" in
+		native)
+			for other in sing-box podkop passwall passwall2 homeproxy; do
+				if ubus call service list "{\"name\":\"$other\"}" 2>/dev/null | jsonfilter -e '@.*.instances.*.running' | grep -q true; then
+					error 'Остановите другую службу прокси перед запуском Обхода.'; return 1
+				fi
+			done
+			/usr/libexec/obhod/native prepare
+			return $?
+			;;
+		''|sing-box) ;;
+		*) error 'Неизвестное ядро.'; return 1 ;;
+	esac
 	# 1.12 is required for modern DNS, WireGuard endpoints and AnyTLS.
 	version=$(/usr/bin/sing-box version 2>/dev/null | head -n 1 | sed -n 's/.*version \([0-9][0-9]*\)\.\([0-9][0-9]*\).*/\1 \2/p')
 	set -- $version
@@ -67,12 +82,37 @@ prepare() {
 
 ready() {
 	count=0
-	while [ "$count" -lt 25 ]; do
-		[ -f "$RUN/ready" ] && return 0
+	ready_limit=25
+	# Native waits for fw4, recovers its journal and confirms the new dnsmasq
+	# instance. Give those steps their own budget within the watchdog grace.
+	native_wait=0
+	if is_native; then ready_limit=45; native_wait=1; fi
+	while [ ! -f "$RUN/ready" ]; do
+		if [ "$count" -ge "$ready_limit" ]; then
+			if [ "$native_wait" = 1 ]; then
+				# Take a last look under the publication lock before a failed
+				# launch is drained. Never accept another worker's marker.
+				native_deadline=0
+				# An empty or incomplete marker must not disable the guard.
+				if [ -f "$RUN/run-pid" ] && read -r worker < "$RUN/run-pid" && [ -n "$worker" ]; then
+					native_deadline=$worker
+				fi
+				return 1
+			fi
+			# A slow legacy launch may have handed DNS to the new worker
+			# before its listeners are ready. Allow one bounded extension
+			# only with its own guard token and evidence of progress.
+			[ "$ready_limit" = 25 ] && [ -f "$RUN/run-pid" ] && read -r worker < "$RUN/run-pid" &&
+				operation alive "$worker" && [ -f "$RUN/ready.pending.$worker" ] &&
+				{ [ -s /etc/obhod/dns-backup.json ] || [ -p "$RUN/log.pipe" ]; } ||
+				{ [ -f "$RUN/ready" ]; return $?; }
+			deadline_owner=$worker
+			ready_limit=45
+		fi
 		sleep 1
 		count=$((count + 1))
 	done
-	return 1
+	return 0
 }
 
 set_enabled() {
@@ -100,6 +140,32 @@ stop_failed() {
 }
 
 stop_and_wait() {
+	if [ -n "${2:-}" ]; then
+		# A start timed out. Serialize the decision and any drain with
+		# run-native's final publication, keeping the DNS handoff.
+		stop_native "$@" 7>/var/lock/obhod-native-dns.guard
+	elif [ "${1:-0}" = 0 ] && { is_native || [ -f "$RUN/network-obhod-tun.json" ]; }; then
+		stop_native 7>/var/lock/obhod-native-dns.guard
+	else
+		stop_running "$@"
+	fi
+}
+
+stop_native() {
+	# procd can respawn our worker during the first dnsmasq restart. Keep
+	# publication closed through the last drain. Lock order is 7 then 8.
+	# Only this shell owns FD 7, including if it dies inside a DNS helper.
+	ucode -e 'import { fdopen } from "fs"; let lease = fdopen(7, "a"); if (!lease || !lease.lock("x")) exit(1);' || return 1
+	if [ -n "${2:-}" ] && [ -f "$RUN/ready" ] && [ -f "$RUN/run-pid" ] &&
+		read -r worker < "$RUN/run-pid" &&
+		[ "$worker" = "$2" ] && operation alive "$worker" 7>&-; then
+		late_ready=1
+		return 0
+	fi
+	stop_running "${1:-0}" 7>&-
+}
+
+stop_running() {
 	preserve_dns=${1:-0}
 	# Explicit stop restores DNS before turning off its listener. A replacement
 	# keeps that dependency through a bounded watchdog grace instead.
@@ -121,6 +187,43 @@ stop_and_wait() {
 	# SIGKILL can leave a DNS child alive after the run PID exits. Drain its
 	# transaction under FD 8 before reporting stop success or clearing enabled.
 	/usr/libexec/obhod/dns "$dns_action" || { error 'Служба остановлена, но не удалось окончательно восстановить DNS. Проверьте DNS и повторите остановку.'; return 1; }
+	if [ -n "$pid" ] && [ -f "$RUN/run-pid" ]; then
+		operation retire-worker "$pid" || return 1
+	fi
+	if [ -f "$RUN/network-obhod-tun.json" ]; then
+		/usr/libexec/obhod/native cleanup || return 1
+	fi
+}
+
+reconcile_native() {
+	message='Не удалось проверить правила Native. Проверьте firewall.'
+	retries=0
+	while :; do
+		if receipt=$(/usr/bin/obhod-core reconcile 9>&- 2>/dev/null) &&
+			[ "$(jsonfilter -s "$receipt" -e '@.result' 2>/dev/null)" = reconciled ]; then
+			break
+		fi
+		code=$(jsonfilter -s "$receipt" -e '@.error.code' 2>/dev/null)
+		case "$code" in
+			firewall_failed|unavailable)
+				# The WAN event can precede completion of fw4's own reload.
+				# Reconcile is idempotent and re-reads every handle. Only
+				# retry for this ready worker. Never replay a user change.
+				logger -t obhod "Native reconcile $code"
+				if [ "$retries" -lt 2 ] && [ -f "$RUN/ready" ] &&
+					[ "$(cat "$RUN/run-pid" 2>/dev/null)" = "$1" ] && operation alive "$1"; then
+					retries=$((retries + 1))
+					sleep 1
+					continue
+				fi ;;
+			firewall_busy) logger -t obhod "Native reconcile $code" ;;
+		esac
+		error "$message"
+		return 1
+	done
+	/usr/libexec/obhod/dns guard "$1" || return 1
+	# Keep any unrelated error, e.g. from a rejected subscription.
+	[ "$(cat "$RUN/error" 2>/dev/null)" != "$message" ] || rm -f "$RUN/error"
 }
 
 recover() {
@@ -131,16 +234,51 @@ recover() {
 		case "$1" in *[!a-zA-Z0-9_-]*) return 1;; esac
 		[ "$(ubus call "network.interface.$1" status 2>/dev/null | jsonfilter -e '@.up')" = true ] || return 0
 	fi
-	token=$(operation acquire apply '' "$$") || return 0
+	# procd may deliver the only WAN-up event while a profile or a list
+	# refresh holds the operation lease. Coalesce late events for this
+	# running Native worker. A waiting recovery must never launch a core,
+	# enable a stopped service or replay the operation it was waiting for.
+	deferred=
+	if ! token=$(operation acquire apply '' "$$"); then
+		[ -f "$RUN/ready" ] && is_native || return 0
+		deferred=$(cat "$RUN/run-pid" 2>/dev/null)
+		operation alive "$deferred" || return 0
+		exec 7>/var/lock/obhod-recover.guard || return 1
+		ucode -e 'import { fdopen } from "fs"; let q = fdopen(7, "a"); if (!q) exit(1); if (!q.lock("xn")) exit(3);'
+		case "$?" in 0) ;; 3) return 0 ;; *) return 1 ;; esac
+		logger -t obhod 'Native recovery queued'
+		waits=0
+		while :; do
+			sleep 1
+			[ -f "$RUN/ready" ] && [ "$(cat "$RUN/run-pid" 2>/dev/null)" = "$deferred" ] &&
+				[ "$(uci -q get obhod.main.enabled)" = 1 ] || return 0
+			token=$(operation acquire apply '' "$$") && break
+			waits=$((waits + 1))
+			if [ "$waits" -ge 20 ]; then
+				logger -t obhod 'Native recovery timed out waiting for operation'
+				return 1
+			fi
+		done
+	fi
 	trap 'operation release apply "$token" "$$"' EXIT
 	exec 9>/var/lock/obhod-apply.lock/lease || return 1
 	operation hold apply "$token" "$$" || return 1
+	[ -z "$deferred" ] || exec 7>&-
 	[ "$(uci -q get obhod.main.enabled)" = 1 ] || return 0
 	pid=$(cat "$RUN/run-pid" 2>/dev/null)
 	case "$pid" in ''|*[!0-9]*) pid= ;; esac
+	if [ -n "$deferred" ]; then
+		[ "$pid" = "$deferred" ] && [ -f "$RUN/ready" ] && is_native && operation alive "$pid" || return 0
+		reconcile_native "$pid"
+		return $?
+	fi
 	if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
 		# procd may still be starting it (including loading cached rule sets).
 		[ -f "$RUN/ready" ] || return 0
+		if is_native; then
+			reconcile_native "$pid"
+			return $?
+		fi
 		if grep -q '0100007F:041D .* 0A ' /proc/net/tcp &&
 			{ nft list set inet sing-box inet4_route_address_set >/dev/null 2>&1 || nft list set inet sing-box obhod_selected_v4 >/dev/null 2>&1; }; then
 			if [ "$(jsonfilter -i "$STATE" -e '@.options.strictDns')" = true ] &&
@@ -151,12 +289,27 @@ recover() {
 		fi
 	fi
 	logger -t obhod 'Сеть доступна; восстанавливаем службу Обхода.'
-	if ! "$0" start; then
+	if ! OBHOD_AUTOMATIC=1 "$0" start; then
 		# A transient outage must retain the user's enabled intent for the next
 		# link-up event, even when this particular recovery attempt failed.
 		set_enabled 1
 		return 1
 	fi
+}
+
+watch_ready() {
+	# A positive observation only renews the local grace counter. The locked
+	# path still adjudicates every miss, token change and actual DNS action.
+	[ -f "$RUN/ready" ] && [ -f "$RUN/dns-watch" ] && [ -f "$RUN/run-pid" ] &&
+		read -r token watcher < "$RUN/dns-watch" && [ "$token" = "$1" ] && [ "$watcher" = "$$" ] &&
+		read -r owner < "$RUN/run-pid" || return 1
+	case "$owner" in ''|0*|*[!0-9]*) return 1;; esac
+	[ -r "/proc/$owner/stat" ] && read -r record < "/proc/$owner/stat" || return 1
+	# Field 2 (comm) can contain spaces and ')' characters.
+	case "${record##*) }" in
+		[RSDI]' '*) kill -0 "$owner" 2>/dev/null;;
+		*) return 1;;
+	esac
 }
 
 dns_watch() {
@@ -165,6 +318,7 @@ dns_watch() {
 	missing=0
 	while :; do
 		sleep 1
+		if watch_ready "$1"; then missing=0; continue; fi
 		/usr/libexec/obhod/dns watch-tick "$1"
 		case "$?" in 0) missing=0;; 3) missing=$((missing + 1));; 4) return 0;; *) return 1;; esac
 		if [ "$missing" -ge 45 ]; then
@@ -176,17 +330,26 @@ dns_watch() {
 
 service() {
 	case "$1" in start|stop|restart|reload|boot|shutdown) ;; *) return 2;; esac
-	token=$(operation acquire apply '' "$$") || return 1
+	token=$(operation acquire apply '' "$$" "$1") || return 1
 	trap 'operation release apply "$token" "$$"' EXIT
 	exec 9>/var/lock/obhod-apply.lock/lease || return 1
 	operation hold apply "$token" "$$" || return 1
 	case "$1" in
 		stop) "$0" stop ;;
-		shutdown) stop_and_wait && /usr/libexec/obhod/fakeip-cache seed ;;
+		reload)
+			if is_native; then
+				[ "$(uci -q get obhod.main.enabled)" = 1 ] || return 0
+				[ -f "$RUN/ready" ] || return 0
+				/usr/libexec/obhod/native reload &&
+					/usr/libexec/obhod/dns guard "$(cat "$RUN/run-pid")"
+			else "$0" start; fi
+			;;
+		shutdown) stop_and_wait && { is_native || /usr/libexec/obhod/fakeip-cache seed; } ;;
 		boot)
 			if [ "$(uci -q get obhod.main.enabled)" = 1 ]; then
 				# Keep procd's respawn budget when WAN is late during boot.
-				OBHOD_CONTROL=1 /etc/init.d/obhod start
+				if is_native; then OBHOD_AUTOMATIC=1 "$0" start
+				else OBHOD_CONTROL=1 /etc/init.d/obhod start; fi
 			else /usr/libexec/obhod/dns restore; fi
 			;;
 		*) "$0" start ;;
@@ -201,16 +364,34 @@ case "$1" in
 	recover) recover "$2" ;;
 	start)
 		start_enabled=$(uci -q get obhod.main.enabled)
+		initial=0
+		if [ "$start_enabled" = 0 ] && [ ! -f "$RUN/ready" ]; then initial=1; fi
+		if is_native && [ "${OBHOD_AUTOMATIC:-0}" != 1 ]; then export OBHOD_CONFIRM_NATIVE=1; fi
 		stop_and_wait 1 || exit 1
 		set_enabled 1 || exit 1
+		deadline_owner= native_deadline= late_ready=0
 		OBHOD_CONTROL=1 /etc/init.d/obhod start >/dev/null 2>&1 && ready && exit 0
 		if [ -s "$RUN/bootstrap-error" ]; then
 			# Keep managed DNS and strict rules while the enabled service recovers.
 			error "$(cat "$RUN/bootstrap-error")"
 			exit 3
 		fi
-		# Preserve the same bounded grace for an RPC rollback to the old profile.
-		if stop_and_wait 1 && [ "$start_enabled" != 1 ]; then set_enabled 0; fi
+		# The worker may have completed publication while the final ready
+		# check timed out. Settle that race under the DNS lock before stop.
+		if [ -n "$deadline_owner" ] && /usr/libexec/obhod/dns settle-start "$deadline_owner"; then
+			exit 0
+		fi
+		# An RPC rollback may still need the old listener. Only an initially
+		# disabled service can retire the hold immediately after the drain.
+		stop_and_wait 1 "$native_deadline" || exit 1
+		[ "$late_ready" != 1 ] || exit 0
+		if [ "$start_enabled" != 1 ]; then
+			set_enabled 0 || exit 1
+			if [ "$initial" = 1 ]; then
+				/usr/libexec/obhod/dns failed-start ||
+					error 'Запуск не удался. Не удалось восстановить DNS, проверьте настройки и повторите остановку.'
+			fi
+		fi
 		exit 1
 		;;
 	stop)

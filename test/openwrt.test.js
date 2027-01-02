@@ -35,7 +35,7 @@ test('router configuration scopes TUN to LAN and provides a loopback DNS upstrea
   assert.equal(tun.address.length, 2);
   assert.equal(config.inbounds.find((inbound) => inbound.tag === 'dns-in').listen, '127.0.0.1');
   assert.equal(config.inbounds.find((inbound) => inbound.tag === 'dns-in').listen_port, 1053);
-  assert.deepEqual(config.route.rules[0], { inbound: ['dns-in'], action: 'hijack-dns' });
+  assert.ok(config.route.rules.some(rule => rule.inbound?.[0] === 'dns-in' && rule.action === 'hijack-dns'));
   assert.equal(config.route.final, 'direct');
   assert.equal(config.outbounds.find((outbound) => outbound.type === 'urltest').outbounds.length, 2);
   assert.equal(config.experimental.clash_api.external_controller, '127.0.0.1:2081');
@@ -45,13 +45,13 @@ test('router configuration scopes TUN to LAN and provides a loopback DNS upstrea
   assert.equal(generateRouterConfig(profile()).dns.strategy, 'ipv4_only');
 });
 
-test('router preserves desktop DNS settings for UDP, TCP, TLS and HTTPS', () => {
+test('router upgrades old UDP and TCP profiles and preserves encrypted settings', () => {
   for (const protocol of ['udp','tcp','tls','https']) {
     const value=profile();
     Object.assign(value.routing,{dnsResolverEnabled:true,dnsProtocol:protocol,dnsServer:protocol==='udp'||protocol==='tcp'?'9.9.9.9':'dns.quad9.net',dnsBootstrap:'9.9.9.9',dnsPath:'/dns-query',dnsTtl:120,enableDiagnostics:true});
     const config=generateRouterConfig(value);
     const dns=config.dns.servers.find(server=>server.tag==='proxy-dns');
-    assert.equal(dns.type,protocol);
+    assert.equal(dns.type,protocol === 'tls' ? 'tls' : 'https');
     assert.equal(dns.detour,'proxy');
     assert.ok(config.dns.rules.some(rule=>rule.rewrite_ttl===120));
     assert.equal(config.log.level,'info');

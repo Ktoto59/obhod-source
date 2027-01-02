@@ -159,6 +159,8 @@ function reconcile(s, rows) {
         !length(filter(source.tunnelIds, id => index(route.failoverTunnelIds, id) < 0)));
     let selected = filter(route.failoverTunnelIds, id => !(id in old) || id in used);
     let removed = length(route.failoverTunnelIds) - length(selected);
+    if (s.backend == 'native' && ((route.activeTunnelId in old && !(route.activeTunnelId in used)) ||
+        (route.failoverEnabled && removed))) exit(4);
     for (let t in rows) {
         if (!selectAll && !removed) break;
         if (!(t.id in old)) { push(selected, t.id); removed = max(0, removed - 1); }

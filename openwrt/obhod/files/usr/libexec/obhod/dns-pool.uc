@@ -14,6 +14,12 @@ if (!match(config.mode || '', /^(fallback|parallel|balanced|filtered-fakeip)$/) 
 let firstPort = config.port == 1153 ? 12053 : 12057;
 if (filtering) {
     if (length(config.servers) != 2 || type(config.servers[0]) != 'int' || type(config.servers[1]) != 'int' || config.servers[0] != 12065 || config.servers[1] != 12066) die('Invalid filtered FakeIP listeners');
+    if (config.matchPort != null) {
+        if (type(config.matchPort) != 'int' || index([12071, 12073], config.matchPort) < 0 ||
+            type(config.ipv6) != 'bool') die('Invalid DNS name matching policy');
+        push(config.servers, config.matchPort);
+        push(config.servers, config.matchPort + 1);
+    }
 }
 else if (length(filter(config.servers, p => type(p) != 'int' ||
     (bootstrap ? index(bootstrapPorts, p) < 0 : p < firstPort || p > firstPort + 3))))
@@ -150,47 +156,10 @@ function extendedError(packet, parsed) {
     }
     return code;
 }
-function permitsFakeIp(q, packet, parsed) {
-    let requested = word(q.packet, q.parsed.end - 4);
-    // Truncated replies trigger the client's normal TCP retry. DNS errors and
-    // non-address queries retain the provider's original response.
-    if ((ord(packet, 2) & 2) || (ord(packet, 3) & 15) || word(q.packet, q.parsed.end - 2) != 1 || index([1, 28], requested) < 0) return false;
-    let offset = parsed.end, answers = [], aliases = {}, total = word(packet, 6) + word(packet, 8) + word(packet, 10);
-    for (let i = 0; i < total; i++) {
-        let owner = nameKey(packet, offset);
-        offset = nameEnd(packet, offset);
-        let kind = word(packet, offset), cls = word(packet, offset + 2), size = word(packet, offset + 8), start = offset + 10;
-        if (kind == 41 && ord(packet, offset + 4)) return false; // Extended RCODE.
-        if (i < word(packet, 6) && cls == 1) {
-            if (kind == 5) aliases[owner] = nameKey(packet, start);
-            else if (kind == requested) push(answers, { owner, start });
-        }
-        offset = start + size;
-    }
-    let reachable = {}, owner = nameKey(q.packet, 12);
-    for (let hops = 0; hops <= word(packet, 6) && owner != null && !reachable[owner]; hops++) {
-        reachable[owner] = true; owner = aliases[owner];
-    }
-    let found = false;
-    for (let answer in answers) {
-        if (!reachable[answer.owner]) continue;
-        found = true;
-        let at = answer.start, nonzero = 0;
-        if (requested == 1) {
-            if (ord(packet, at) == 127) return false;
-            for (let j = 0; j < 4; j++) nonzero |= ord(packet, at + j);
-            if (!nonzero) return false;
-        }
-        else {
-            for (let j = 0; j < 15; j++) nonzero |= ord(packet, at + j);
-            if (!nonzero && ord(packet, at + 15) <= 1) return false;
-        }
-    }
-    return found;
+function emptyResponse(packet, q, code) {
+    return substr(packet, 0, 2) + sprintf('%c%c', 128 | (ord(packet, 2) & 121), 128 | code | (ord(packet, 3) & 16)) + bytes(1) + bytes(0) + bytes(0) + bytes(0) + substr(packet, 12, q.end - 12);
 }
-function failure(packet, q) {
-    return substr(packet, 0, 2) + sprintf('%c%c', 128 | (ord(packet, 2) & 121), 130 | (ord(packet, 3) & 16)) + bytes(1) + bytes(0) + bytes(0) + bytes(0) + substr(packet, 12, q.end - 12);
-}
+function failure(packet, q) { return emptyResponse(packet, q, 2); }
 function listener(kind) {
     let fd = socket.create(socket.AF_INET, kind | socket.SOCK_NONBLOCK);
     if (!fd || !fd.setopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1) ||
@@ -234,6 +203,16 @@ finish = function(q, response) {
 function attempt(q, index) {
     if (q.done || q.sent[index]) return;
     let source = sources[index], packet = bytes(q.id) + substr(q.packet, 2);
+    if (filtering) {
+        q.current = index;
+        if (index == 2) {
+            // Use the same name with a bare A question. No user options or
+            // answers enter this local-only check, including for TXT and MX.
+            packet = bytes(q.id) + bytes(256) + bytes(1) + bytes(0) + bytes(0) + bytes(0)
+                + substr(q.packet, 12, q.parsed.end - 16) + bytes(1) + bytes(1);
+            q.matchQuestion = question(packet);
+        }
+    }
     q.sent[index] = now();
     if (config.mode == 'fallback') {
         q.current = index;
@@ -293,7 +272,7 @@ function submit(packet, address, client) {
     let q = { id: nextId(), packet, parsed, address, client, sent: {}, failed: {}, done: false, deadline: now() + TIMEOUT };
     pending[q.id] = q;
     if (client) client.active++;
-    if (filtering) attempt(q, 0);
+    if (filtering) attempt(q, config.matchPort ? 2 : 0);
     else if (config.mode == 'fallback') next(q);
     else if (config.mode == 'parallel') for (let index, source in sources) attempt(q, index);
     else {
@@ -303,16 +282,40 @@ function submit(packet, address, client) {
         q.next = now() + 350;
     }
 }
+// The matching graph in dns-filter-config.uc returns exactly one root A
+// record with TTL 1 for an unselected name. This marker stays on loopback.
+const DIRECT_MARKER = chr(0) + bytes(1) + bytes(1) + bytes(0) + bytes(1) + bytes(4) + sprintf('%c%c%c%c', 192, 0, 2, 63);
 function answer(index, packet, expected) {
     let q = length(packet) >= 12 ? pending[word(packet, 0)] : null;
     let parsed = length(packet) >= 12 ? question(packet) : null;
-    if (!q || !(ord(packet, 2) & 128) || (expected && q != expected) || !q.sent[index] || q.failed[index] || !parsed || parsed.key != q.parsed.key || (ord(packet, 2) & 120) != (ord(q.packet, 2) & 120) || !validPacket(packet, parsed)) {
+    let request = filtering && index == 2 ? q?.matchQuestion : q?.parsed;
+    if (!q || !(ord(packet, 2) & 128) || (expected && q != expected) || !q.sent[index] || q.failed[index] || !parsed || !request || parsed.key != request.key || (ord(packet, 2) & 120) != (ord(q.packet, 2) & 120) || !validPacket(packet, parsed)) {
         if ((config.mode == 'fallback' || filtering) && expected && !expected.done) expected.failed[index] = true;
         return;
     }
     if (filtering) {
-        if (index == 1 || !permitsFakeIp(q, packet, parsed)) { finish(q, packet); return; }
-        q.realSucceeded = true; q.failed[0] = true;
+        if (index != q.current) return;
+        if (index == 2) {
+            let code = ord(packet, 3) & 15;
+            if (!(ord(packet, 2) & 2) && !code && word(packet, 6) == 1 &&
+                !word(packet, 8) && !word(packet, 10) && substr(packet, parsed.end) == DIRECT_MARKER) {
+                attempt(q, 3);
+                return;
+            }
+            if (code != 3 || (ord(packet, 2) & 2) || length(packet) != parsed.end) {
+                finish(q, failure(q.packet, q.parsed));
+                return;
+            }
+            let kind = word(q.packet, q.parsed.end - 4);
+            if (kind == 64 || kind == 65 || (kind == 28 && !config.ipv6)) {
+                finish(q, emptyResponse(q.packet, q.parsed, 0));
+                return;
+            }
+            attempt(q, 0);
+            return;
+        }
+        if (index != 0 || !permitsFakeIp(q, packet, parsed)) { finish(q, packet); return; }
+        q.failed[0] = true;
         attempt(q, 1);
         return;
     }
@@ -460,7 +463,7 @@ while (true) {
             q.refused = null;
             q.failed[q.current] = true;
         }
-        if (stamp >= q.deadline || (q.negativeUntil && stamp >= q.negativeUntil) || length(q.failed) == length(sources) || (filtering && q.failed[0] && !q.realSucceeded)) {
+        if (stamp >= q.deadline || (q.negativeUntil && stamp >= q.negativeUntil) || length(q.failed) == length(sources) || (filtering && q.failed[q.current])) {
             if (bootstrap && (!lastBootstrapError || stamp - lastBootstrapError >= 30000)) {
                 lastBootstrapError = stamp;
                 writefile(BOOTSTRAP_ERROR, 'Bootstrap DoH: все серверы недоступны или вернули непригодный адрес.\n');

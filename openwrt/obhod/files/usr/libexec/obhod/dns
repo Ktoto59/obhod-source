@@ -13,6 +13,11 @@ ucode -e 'import { fdopen } from "fs"; let lease = fdopen(8, "a"); if (!lease ||
 # A live watchdog retains the listener dependency across short replacements and
 # procd respawns. Its grace is bounded even when the replacing caller is killed.
 RUN=/var/run/obhod
+# Pending Native changes must not alter a recovering worker's live DNS policy.
+DNS_POLICY=/etc/obhod/settings.json
+if [ -f "$RUN/config.json" ] && [ "$(jsonfilter -i "$RUN/config.json" -e '@.backend' 2>/dev/null)" = native ]; then
+	DNS_POLICY="$RUN/config.json"
+fi
 HOLD="$RUN/dns-watch"
 watch_error='Служба не восстановилась; DNS оставлен за Обходом. Повторите запуск или выключите службу для восстановления прежнего DNS.'
 watch_alive() {
@@ -50,11 +55,12 @@ ensure_watch() {
 	return 1
 }
 publish_ready=0
+pending_ready=
 expire_watch=0
 case "$1" in
 	guard)
 		worker_owns_dns "$2" || exit 1
-		if [ "$(jsonfilter -i /etc/obhod/settings.json -e '@.options.strictDns')" != true ]; then
+		if [ "$(jsonfilter -i "$DNS_POLICY" -e '@.options.strictDns')" != true ]; then
 			guard_restore
 			exit $?
 		fi
@@ -66,6 +72,25 @@ case "$1" in
 		exit 0
 		;;
 	hold) ensure_watch; exit $? ;;
+	settle-start)
+		# Only a worker whose own pending token was observed by control may
+		# win the last check. If this side wins, revoke its rename under
+		# the same FD 8 lock as ready. Never revoke a replacement's token.
+		case "$2" in ''|*[!0-9]*) exit 1;; esac
+		worker_owns_dns "$2" || exit 1
+		token="$RUN/ready.pending.$2"
+		[ ! -f "$RUN/ready" ] || [ -e "$token" ] || exit 0
+		rm -f "$token"
+		exit 1
+		;;
+	failed-start)
+		# The service lease has been drained. Recheck disabled intent under
+		# FD 8 and leave the watchdog in place on any restore failure.
+		[ "$(uci -q get obhod.main.enabled)" = 0 ] || exit 1
+		worker_ready && exit 1
+		expire_watch=1
+		set -- restore
+		;;
 	watch-tick|watch-expire)
 		[ -f "$HOLD" ] && read -r watch_token watch_pid < "$HOLD" && [ "$watch_token" = "$2" ] || exit 4
 		worker_ready && exit 0
@@ -95,8 +120,9 @@ case "$1" in
 	ready)
 		pid=$2
 		worker_owns_dns "$pid" || exit 1
+		[ "${3:-}" != pending ] || pending_ready="$RUN/ready.pending.$pid"
 		publish_ready=1
-		if [ "$(jsonfilter -i /etc/obhod/settings.json -e '@.options.manageDns')" != false ]; then
+		if [ "$(jsonfilter -i "$DNS_POLICY" -e '@.options.manageDns')" != false ]; then
 			ensure_watch || exit 1
 			set -- apply "$pid"
 		else
@@ -106,20 +132,84 @@ case "$1" in
 esac
 # Explicit stop cancels a grace period before draining any in-flight apply.
 [ "$1" != restore ] || [ "$expire_watch" = 1 ] || rm -f "$HOLD" || exit 1
+native_dns_config() {
+	grep -qxF 'server=127.0.0.1#1053' "$1" 2>/dev/null &&
+		grep -qxF no-resolv "$1" &&
+		{ [ "$manage_cache" != 1 ] || grep -qxF 'cache-size=0' "$1"; }
+}
+native_dns_sockets() {
+	# Match the socket inodes of this process, even during a procd handoff.
+	# A listening socket elsewhere in the namespace does not establish readiness.
+	{ ls -l "/proc/$1/fd" 2>/dev/null; cat /proc/net/udp /proc/net/tcp; } |
+		awk '
+			$NF ~ /^socket:\[[0-9]+\]$/ { owned[substr($NF,9,length($NF)-9)] = 1; next }
+			$2 ~ /:0035$/ && ($10 in owned) {
+				if ($4 == "07") udp = 1
+				if ($4 == "0A") tcp = 1
+			}
+			END { exit !(udp && tcp) }
+		'
+}
+# The ujail wrapper also matches pidof dnsmasq and includes the config path.
+# During boot an atomic replacement can leave an old file mounted in the
+# daemon's jail even after the host path and UCI show the correct settings.
+native_dns_ready() {
+	config_file="/var/etc/dnsmasq.conf.$section"
+	native_dns_config "$config_file" || return 1
+	for instance in $(pidof dnsmasq 2>/dev/null); do
+		case " ${previous_dns:-} " in *" $instance "*) continue ;; esac
+		[ "$(readlink "/proc/$instance/exe")" = /usr/sbin/dnsmasq ] || continue
+		tr '\000' '\n' < "/proc/$instance/cmdline" 2>/dev/null | grep -qxF "$config_file" || continue
+		native_dns_config "/proc/$instance/root$config_file" && native_dns_sockets "$instance" && return 0
+	done
+	return 1
+}
+wait_native_dns() {
+	attempt=0
+	while ! native_dns_ready; do
+		attempt=$((attempt + 1))
+		[ "$attempt" -lt 13 ] || return 1
+		if [ "$attempt" = 5 ]; then
+			# A concurrent boot-time restart may have used the pre-commit
+			# config. Retry once, with no write and only while we still own it.
+			worker_owns_dns "$pid" &&
+				[ "$(command uci -q get "dhcp.$section.server")" = '127.0.0.1#1053' ] &&
+				[ "$(command uci -q get "dhcp.$section.noresolv")" = 1 ] &&
+				{ [ "$manage_cache" != 1 ] || [ "$(command uci -q get "dhcp.$section.cachesize")" = 0 ]; } &&
+				reload_dns || return 1
+		fi
+		sleep 1
+	done
+	worker_owns_dns "$pid"
+}
 # Publish readiness inside FD 8, so watchdog expiry cannot undo a successful
 # apply between its commit and the worker announcing that it is ready.
 finish() {
 	result=$?
 	if [ "$result" = 0 ] && [ "${restoring:-0}" = 1 ]; then
-		[ "$publish_ready" = 1 ] && [ "$(jsonfilter -i /etc/obhod/settings.json -e '@.options.strictDns')" = true ] ||
+		[ "$publish_ready" = 1 ] && [ "$(jsonfilter -i "$DNS_POLICY" -e '@.options.strictDns')" = true ] ||
 			guard_restore || result=1
 	fi
 	[ "$result" != 0 ] || [ "$expire_watch" != 1 ] || rm -f "$HOLD" || result=1
-	[ "$result" != 0 ] || [ "$publish_ready" != 1 ] || touch "$RUN/ready" || result=1
+	if [ "$result" = 0 ] && [ "$publish_ready" = 1 ] && [ "${restoring:-0}" != 1 ] &&
+		[ "$(jsonfilter -i "$DNS_POLICY" -e '@.backend' 2>/dev/null)" = native ]; then
+		wait_native_dns || result=1
+	fi
+	if [ "$result" = 0 ] && [ "$publish_ready" = 1 ]; then
+		# The legacy worker can revoke its own token during an in-flight
+		# transaction. Rename it under FD 8, never recreate a cancelled one.
+		if [ -n "$pending_ready" ]; then
+			mv "$pending_ready" "$RUN/ready" || result=1
+		else
+			touch "$RUN/ready" || result=1
+		fi
+	fi
 	if [ "$result" = 0 ] && [ "$publish_ready" = 1 ]; then
 		case "$(cat "$RUN/error" 2>/dev/null)" in
 			"$watch_error") rm -f "$RUN/error" ;;
 			'Bootstrap DoH:'*) [ -f "$RUN/bootstrap-error" ] || rm -f "$RUN/error" ;;
+			'Не удалось запустить Native. '*|'Не удалось настроить DNS для Native.')
+				[ "$(jsonfilter -i "$DNS_POLICY" -e '@.backend' 2>/dev/null)" != native ] || rm -f "$RUN/error" ;;
 		esac
 	fi
 	[ -z "${WORK:-}" ] || { rm -f "$staged" "$WORK/original" "$WORK/obhod_dns_work" "$WORK/.uci/obhod_dns_work"; rmdir "$WORK/.uci" "$WORK" 2>/dev/null; }
@@ -153,7 +243,10 @@ commit_dns() {
 }
 
 append_server() { json_add_string '' "$1"; }
-reload_dns() { (exec 8>&-; /etc/init.d/dnsmasq restart >/dev/null 2>&1); }
+reload_dns() {
+	previous_dns=$(pidof dnsmasq 2>/dev/null)
+	(exec 8>&-; /etc/init.d/dnsmasq restart >/dev/null 2>&1)
+}
 save_backup() { json_dump > "$BACKUP.tmp" && mv "$BACKUP.tmp" "$BACKUP"; }
 mark_applied() {
 	json_load "$(cat "$BACKUP")" && json_add_string phase applied && save_backup

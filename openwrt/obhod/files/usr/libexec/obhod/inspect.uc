@@ -1,6 +1,117 @@
 // SPDX-License-Identifier: Apache-2.0
-import { readfile, lsdir } from 'fs';
+import { readfile, lsdir, stdin, stat } from 'fs';
 let mode = ARGV[0];
+if (mode == 'native-logs') {
+    let status = json(stdin.read('all') || '{}'), lines = [];
+    for (let item in status.events || [])
+        push(lines, item.time + ' [' + item.level + '] ' + item.message);
+    printf('%J\n', { text: join('\n', lines) });
+    exit(0);
+}
+function nativeRoute(status, saved) {
+    let confirmed = status.pending ? readfile('/etc/obhod/native-confirmed.json') : null;
+    let settings = confirmed ? json(confirmed) : (saved || json(readfile('/etc/obhod/settings.json') || '{}'));
+    let group = status.groups?.['obhod-auto'] || status.groups?.['obhod-manual'];
+    let id = group?.selected || settings.profile?.routing?.activeTunnelId;
+    let tunnel = filter(settings.profile?.tunnels || [], t => t.id == id)[0];
+    let delay = group?.delayMs?.[id], checked = group?.checkedAt || 0;
+    return { name: tunnel?.name || '', delay, checkedAt: checked, receivedAt: time(),
+        maxAge: 900, known: !!checked, ok: delay > 0, passiveGroup: !!status.groups?.['obhod-auto'],
+        probeOk: delay > 0, diagnostic: true };
+}
+if (mode == 'native') {
+    printf('%J\n', nativeRoute(json(stdin.read('all') || '{}')));
+    exit(0);
+}
+
+function statusText(path) {
+    // Match command substitution in the RPC shell, including multiline errors.
+    return replace(readfile(path) || '', /\n+$/, '');
+}
+function routeValue(value) {
+    return value == null ? '' : '' + value;
+}
+function statusObject(path) {
+    try {
+        let value = json(readfile(path) || '{}');
+        if (type(value) == 'object') return value;
+    } catch (_) {}
+    return {};
+}
+if (mode == 'status') {
+    let result = json(stdin.read('all'));
+    let run = ARGV[1];
+    let settings = statusObject(ARGV[3]);
+    result.configured = (stat(ARGV[3])?.size || 0) > 0;
+    result.nativeRevision = routeValue(settings.nativeRevision);
+    result.nativePending = routeValue(settings.nativePending);
+    result.subscriptionRevision = routeValue(settings.subscriptionRevision);
+    result.subscriptionPending = stat(run + '/subscription-pending')?.type == 'file';
+    result.wireguard = index(result.version, 'with_wireguard') >= 0;
+    result.version = split(result.version, '\n')[0] || '';
+    result.dnsPoolReady = result.backend == 'native' || stat('/usr/lib/ucode/socket.so')?.type == 'file';
+    result.coreBusy = lsdir('/var/lock/obhod-core.lock') != null;
+    result.updateBusy = lsdir('/var/lock/obhod-update.lock') != null;
+    result.obhodVersion = statusText('/usr/share/obhod/version');
+    let release = statusObject(run + '/update-release.json');
+    result.availableVersion = routeValue(release.version);
+    result.updateAvailable = result.availableVersion != result.obhodVersion && routeValue(release.available) == 'true';
+    result.error = statusText(run + '/error');
+    if (!result.error && stat(run + '/ready')?.type == 'file')
+        result.error = statusText(run + '/bootstrap-error');
+    let files = {
+        coreAction: 'core-action', coreState: 'core-state', coreMessage: 'core-message',
+        updateState: 'update-state', updateMessage: 'update-message',
+        jobState: 'job-state', jobAction: 'job-action', jobMessage: 'job-message',
+        subscriptionState: 'subscription-state', subscriptionMessage: 'subscription-message',
+        subscriptionChecked: 'subscription-checked', subscriptionNext: 'subscription-next'
+    };
+    for (let field, file in files)
+        result[field] = statusText(ARGV[1] + '/' + file);
+    // One snapshot per reply. An absent or incomplete optional telemetry
+    // file must not prevent a caller from observing the service state.
+    let current = {}, nested = false;
+    try {
+        if (result.backend == 'native') {
+            current = nativeRoute(json(result.nativeStatus || '{}'), settings);
+        } else {
+            let data = json(readfile(ARGV[1] + '/telemetry.json') || '{}');
+            nested = type(data?.route) == 'object';
+            current = nested ? data.route : data;
+            if (!current?.name) {
+                // A fixed route is known without probing. Never infer which
+                // group member is active from the editable configuration.
+                let active = json(readfile(ARGV[1] + '/active-route.json') || '{}').profile;
+                if (active?.routing?.activeTunnelId && !active.routing.failoverEnabled)
+                    current.name = filter(active.tunnels || [], t => t.id == active.routing.activeTunnelId)[0]?.name;
+            }
+        }
+    } catch (_) {
+        current = {};
+    }
+    result.routeName = routeValue(current?.name);
+    result.routeDelay = routeValue(current?.delay);
+    result.routeCheckedAt = routeValue(current?.checkedAt);
+    result.routeReceivedAt = routeValue(current?.receivedAt);
+    result.routeDiagnosedAt = routeValue(current?.diagnosedAt);
+    result.routeMaxAge = routeValue(current?.maxAge);
+    result.routeFailedAt = routeValue(current?.failedAt);
+    result.routeHistoryUnavailable = routeValue(current?.historyUnavailable) == 'true';
+    if (nested) {
+        result.routeKnown = length(result.routeCheckedAt + result.routeFailedAt) > 0;
+        result.routeOk = int(result.routeDelay || '0') > 0 &&
+            int(result.routeFailedAt || '0') <= int(result.routeCheckedAt || '0');
+    } else {
+        result.routeKnown = routeValue(current?.known) == 'true';
+        result.routeOk = routeValue(current?.ok) == 'true';
+    }
+    result.routeStaleMinutes = statusText(ARGV[2]);
+    // Keep the earlier busy sample and also catch work started during the read.
+    result.jobBusy = result.jobBusy || lsdir('/var/lock/obhod-job.lock') != null;
+    result.applyBusy = result.applyBusy || statusText('/var/lock/obhod-apply.lock/kind') == 'apply';
+    printf('%J\n', result);
+    exit(0);
+}
 if (mode == 'interfaces') {
     let network = json(readfile(ARGV[1]) || '{}'), devices = [];
     for (let name in lsdir('/sys/class/net') || []) {

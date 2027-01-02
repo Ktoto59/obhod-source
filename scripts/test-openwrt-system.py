@@ -474,18 +474,56 @@ def schema_tests():
     settings = LAB / 'etc/obhod/settings.json'
     settings.write_bytes((ROOT / '.tmp/openwrt-legacy-settings.json').read_bytes())
     original = settings.read_bytes()
-    (LAB / 'var/run/obhod/controller-secret').write_text('11111111-2222-4333-8444-555555555555')
-    inside('/usr/bin/ucode', '/usr/libexec/obhod/prepare.uc')
-    migrated = json.loads((LAB / 'var/run/obhod/config.json').read_text())
-    expected = json.loads((ROOT / '.tmp/openwrt-fakeip-config.json').read_text())
-    expected['experimental']['clash_api'] = migrated['experimental']['clash_api']
-    assert migrated == expected
-    assert settings.read_bytes() == original
+    work = LAB / 'var/run/obhod'
+    secret = '11111111-2222-4333-8444-555555555555'
+    (work / 'controller-secret').write_text(secret)
+    fake['experimental']['clash_api'] = {
+        'external_controller': '127.0.0.1:2081', 'secret': secret, 'access_control_allow_origin': []}
+
+    def graph(config):
+        # References are by tag, and "final" is explicit. Migration appends the
+        # bootstrap listener. Only its position among the servers may differ.
+        dns = config['dns']
+        assert dns['final'] == 'direct-dns'
+        servers = dns['servers']
+        bootstrap = [server for server in servers if server['tag'] == 'bootstrap-dns']
+        assert bootstrap == [{'tag': 'bootstrap-dns', 'type': 'tcp', 'server': '127.0.0.1', 'server_port': 1155}]
+        assert len({server['tag'] for server in servers}) == len(servers)
+        return {**config, 'dns': {**dns, 'servers': [s for s in servers if s not in bootstrap]}}
+
+    core = LAB / 'usr/bin/sing-box'
+    assert not core.exists()
+    shutil.copyfile(binary, core)
+    core.chmod(0o755)
+
+    def prepare_saved():
+        saved = settings.read_bytes()
+        # Run the installed pipeline including the kernel routes, DNS filter
+        # and pool, then sing-box check on the actual configuration.
+        inside('/usr/libexec/obhod/prepare-config', 'prepare', '/etc/obhod/settings.json', '/var/run/obhod')
+        assert settings.read_bytes() == saved and (work / 'controller-secret').read_text() == secret
+        inside('/usr/bin/sing-box', 'check', '-c', '/var/run/obhod/bootstrap.json')
+        pool = json.loads((work / 'dns-pool-filter.json').read_text())
+        assert pool == {'mode': 'filtered-fakeip', 'port': 1156, 'servers': [12065, 12066]}
+        sidecar = json.loads((work / 'bootstrap.json').read_text())
+        bootstrap = json.loads((work / 'dns-pool-bootstrap.json').read_text())
+        ports = [inbound['listen_port'] for inbound in sidecar['inbounds']]
+        assert ports and bootstrap == {'mode': 'fallback', 'port': 1155, 'servers': ports}
+        actual = json.loads((work / 'config.json').read_text())
+        assert graph(actual) == graph(fake)
+        return actual, sidecar
+
+    migrated, sidecar = prepare_saved()
+    assert prepare_saved() == (migrated, sidecar)
     # A new saved configuration is idempotent and retains its RAM cache.
-    data = json.loads(original); data['config'] = expected
+    data = json.loads(original)
+    data['options']['dnsMode'] = 'fakeip'
+    data['config'] = json.loads(fake_path.read_text())
     settings.write_text(json.dumps(data))
-    inside('/usr/bin/ucode', '/usr/libexec/obhod/prepare.uc')
-    assert json.loads((LAB / 'var/run/obhod/config.json').read_text()) == expected
+    current, current_sidecar = prepare_saved()
+    assert prepare_saved() == (current, current_sidecar)
+    assert graph(current) == graph(migrated) and current_sidecar == sidecar
+    core.unlink()
     settings.unlink()
     print('PASS: legacy profiles migrate to the shared FakeIP configuration without rewriting secrets or rules')
 
@@ -493,7 +531,10 @@ def schema_tests():
 def socket_component_tests():
     """Offline upgrade remains possible; startup needs the local DNS component."""
     paths = ['usr/bin/sing-box', 'bin/ubus', 'usr/libexec/obhod/dns-pool-install',
-             'etc/obhod/settings.json', 'var/run/obhod/controller-secret']
+             'etc/obhod/settings.json', 'var/run/obhod/controller-secret',
+             'var/run/obhod/active-route.json', 'var/run/obhod/prepared.sha',
+             'var/run/obhod/config.json', 'var/run/obhod/bootstrap.json']
+    paths.extend(f'var/run/obhod/dns-pool-{group}.json' for group in ('direct', 'proxy', 'bootstrap', 'filter'))
     saved = {name: ((LAB/name).read_bytes(), (LAB/name).stat().st_mode & 0o777)
              if (LAB/name).exists() else None for name in paths}
     module = LAB/'usr/lib/ucode/socket.so'
@@ -533,8 +574,6 @@ def socket_component_tests():
             if data is not None:
                 target.write_bytes(data[0]); target.chmod(data[1])
         calls.unlink(missing_ok=True)
-        for name in ['direct', 'proxy', 'bootstrap', 'filter']:
-            (LAB/f'var/run/obhod/dns-pool-{name}.json').unlink(missing_ok=True)
     print('PASS: missing DNS component fails closed, explicit preparation and idempotent reuse')
 
 
@@ -546,15 +585,25 @@ def rpc_tests():
     manager = LAB / 'etc/init.d/obhod'
     manager.write_text('#!/bin/sh\ncase "$1" in start|restart) rm -f /var/run/obhod/ready; [ ! -f /tmp/reject-start ] || exit 1; touch /var/run/obhod/ready;; stop) rm -f /var/run/obhod/ready;; esac\n')
     manager.chmod(0o755)
-    state = {'version': 1, 'profile': {'version': 6, 'tunnels': [], 'test_padding': 'x' * 150000}, 'options': {'manageDns': False}, 'config': {'outbounds': [{'type': 'direct', 'tag': 'direct'}]}}
+    state = json.loads((ROOT / '.tmp/openwrt-legacy-settings.json').read_text())
+    state['version'] = 1
+    state['profile']['test_padding'] = 'x' * 150000
+    state['options'].update(manageDns=False, dnsMode='fakeip')
+    state['config'] = json.loads((ROOT / '.tmp/openwrt-fakeip-config.json').read_text())
     def call(method, body):
         result = run(['chroot', LAB, '/usr/libexec/rpcd/obhod', 'call', method], input=json.dumps(body))
         assert result.returncode == 0, result.stderr
         if method == 'subscription':
             assert not result.stderr, result.stderr
         return json.loads(result.stdout)
+    # A partial outbound-only fixture must fail graph validation even with a stub core.
+    partial = {**state, 'config': {'outbounds': [{'type': 'direct', 'tag': 'direct'}]}}
+    result = call('apply', {'settings': json.dumps(partial), 'start': False})
+    assert not result['ok'] and 'граф' in result['error'] and not (LAB / 'etc/obhod/settings.json').exists()
     first = json.dumps(state)
-    assert call('apply', {'settings': first, 'start': False})['ok']
+    assert 150000 < len(first.encode()) < 196608
+    result = call('apply', {'settings': first, 'start': False})
+    assert result['ok'], result
     # Small RPC requests carry a large UTF-8 profile without crossing LuCI's
     # single-string parser limit. Splits may fall inside a Unicode character.
     import uuid
@@ -676,15 +725,19 @@ def observability_tests():
             value={'proxies':{'proxy':{'now':'tunnel-bbb'},'tunnel-bbb':{'history':[{'time':stamp,'delay':83}]}}} if self.path=='/proxies' else {'delay':83}
             body=json.dumps(value).encode();self.send_response(200);self.send_header('Content-Length',str(len(body)));self.end_headers();self.wfile.write(body)
         def log_message(self,*args):pass
+    ubus = LAB / 'bin/ubus'
+    backup = LAB / 'tmp/real-ubus'
+    shutil.copy2(ubus, backup)
     server=http.server.HTTPServer(('127.0.0.1',2081),Handler)
     thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
     try:
         (LAB/'var/run/obhod/ready').touch()
         inside('/usr/libexec/obhod/monitor','once')
         metrics=json.loads((LAB/'var/run/obhod/telemetry.json').read_text())['route']
-        assert metrics['name']=='Selected' and metrics['delay']==83 and metrics['checkedAt'] > 0
+        assert metrics['name']=='Selected' and metrics['delay']==83 and metrics['checkedAt'] > 0, (
+            metrics, requests, (LAB / 'var/run/obhod/active-route.json').exists())
         # procd transport is stubbed, while worker execution, parsing and locks are real.
-        ubus=LAB/'bin/ubus'; shutil.copyfile(ubus,LAB/'tmp/real-ubus');ubus.unlink()
+        ubus.unlink()
         ubus.write_text('''#!/bin/sh
 if [ "$1 $2 $3" = 'call service set' ]; then
  command=$(jsonfilter -s "$4" -e '@.instances.task.command[0]')
@@ -720,25 +773,35 @@ echo '{}'
         assert call('status')['jobState']=='error' and not call('status')['running'], 'Restart cannot enable a stopped service'
     finally:
         server.shutdown();server.server_close();thread.join()
-        shutil.copyfile(LAB/'tmp/real-ubus',LAB/'bin/ubus')
+        backup.replace(ubus)
         state.write_bytes(previous)
     print('PASS: protected loopback controller, actual selected-route telemetry, bounded redacted RAM log, interface discovery, diagnostics and asynchronous service toggle')
 
 
 def lifecycle_tests():
-    # Exercise the actual supervisor and FIFO logger. A sleeping monitor must not
-    # prevent core shutdown until procd's termination deadline kills the parent.
+    # Exercise the supervisor and FIFO logger without a background probe.
     state=LAB/'etc/obhod/settings.json'; saved=state.read_bytes()
     core=LAB/'usr/bin/sing-box'; original=core.read_bytes()
     (LAB/'proc/net').mkdir(parents=True,exist_ok=True)
-    (LAB/'proc/net/tcp').write_text(' 0: 0100007F:041D 00000000:0000 0A \n')
-    state.write_text('{"options":{"manageDns":false},"profile":{"routing":{},"tunnels":[]}}')
+    # procd normally starts the encrypted bootstrap and filter first. Use the
+    # generated port set for the simulated socket table, not just :1053.
+    work = LAB / 'var/run/obhod'
+    assert json.loads(saved)['options']['manageDns'] is False
+    inside('/usr/libexec/obhod/prepare-config', 'prepare', '/etc/obhod/settings.json', '/var/run/obhod')
+    ports = {1053, 1155, 1156}
+    bootstrap = json.loads((work / 'bootstrap.json').read_text())
+    ports.update(item['listen_port'] for item in bootstrap['inbounds'])
+    (LAB/'proc/net/tcp').write_text(''.join(
+        f' {i}: 0100007F:{port:04X} 00000000:0000 0A \n' for i, port in enumerate(sorted(ports))))
     core.write_text('#!/bin/sh\necho $$ > /tmp/lifecycle-core-pid\ntrap "exit 0" TERM INT\nwhile :; do sleep 1; done\n');core.chmod(0o755)
+    monitor=LAB/'usr/libexec/obhod/monitor'
+    old_monitor=monitor.read_bytes()
+    monitor.write_text('#!/bin/sh\necho unexpected >> /tmp/unrequested-probe\n')
     process=subprocess.Popen(['chroot',str(LAB),'/usr/libexec/obhod/run'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
     try:
         deadline=time.monotonic()+5
         while not (LAB/'var/run/obhod/ready').exists() and time.monotonic()<deadline:time.sleep(.05)
-        assert (LAB/'var/run/obhod/ready').exists()
+        assert (work/'ready').exists(), (process.poll(), (work/'error').read_text() if (work/'error').exists() else '')
         time.sleep(.5)
         pid=int((LAB/'tmp/lifecycle-core-pid').read_text())
         process.terminate();process.wait(timeout=10)
@@ -747,10 +810,12 @@ def lifecycle_tests():
         except ProcessLookupError:pass
         else:raise AssertionError('Core remained alive after supervisor shutdown')
         assert not (LAB/'var/lock/obhod-monitor.lock').exists()
+        assert not (LAB/'tmp/unrequested-probe').exists()
     finally:
         if process.poll() is None:process.kill();process.wait()
+        monitor.write_bytes(old_monitor)
         core.write_bytes(original);core.chmod(0o755);state.write_bytes(saved)
-    print('PASS: actual supervisor stops the core, FIFO logger and sleeping monitor within the procd deadline')
+    print('PASS: actual supervisor starts no automatic probe and stops the core and FIFO logger within the procd deadline')
 
 
 def recovery_tests():

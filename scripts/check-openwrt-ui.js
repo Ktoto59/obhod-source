@@ -86,7 +86,10 @@ app.whenReady().then(async () => {
       }
       const view = { extend: value => value };
       let staged=[], uploadChunks=0, handlerWork, logRequests=0;
+      let tabHidden=false, rpcRequests=0, recoveryReply=null;
+      Object.defineProperty(document, 'hidden', { configurable:true, get:()=>tabHidden });
       const rpc = { declare: spec => async (...args) => {
+        rpcRequests++;
         if (spec.object === 'obhod') assert(spec.nobatch === true, 'Obhod RPC calls must not share a batch');
         assert(new TextEncoder().encode(JSON.stringify(args)).length<60000,'Every RPC request stays below the device parser limit');
         if(spec.method==='upload') {
@@ -96,9 +99,10 @@ app.whenReady().then(async () => {
         }
         if (spec.method === 'status') {
           if (failStatus) throw new Error('No related RPC reply');
+          if (recoveryReply) return recoveryReply;
           return { dnsPoolReady, running, configured: true, version: 'sing-box version 1.12.22', coreFlavor, coreBusy, wireguard,
             obhodVersion:appVersion, updateBusy, updateAvailable, updateState, availableVersion:'0.1.7',jobBusy,jobState,
-            ...(refreshPending ? {jobAction:'subscription-refresh', jobMessage:'Проверяем подписку…'} : {}),
+            ...(refreshPending ? {jobAction:'subscription-refresh', jobMessage:'Проверяем подписку…'} : jobBusy ? {jobAction:'diagnostics'} : {}),
             routeName:'Сервер из работающего ядра',routeDelay:'83',routeOk:true,routeKnown:true,routeMaxAge:90,
             routeCheckedAt:Math.floor(Date.now()/1000),routeReceivedAt:Math.floor(Date.now()/1000) };
         }
@@ -307,14 +311,47 @@ app.whenReady().then(async () => {
       page.restartButton.click();await handlerWork;assert(running && serviceRequests.at(-1)==='restart' && saves===1,'Restart uses the saved configuration');
       assert(page.liveRoute.textContent==='Сервер из работающего ядра' && page.liveDelay.textContent.startsWith('83 мс'),'Header displays actual selected route and delay: '+page.liveRoute.textContent+' / '+page.liveDelay.textContent);
       await page.runDiagnostics();assert(diagnosticRequests.length===1 && page.diagnosticButton.disabled,'Background diagnostics starts');
-      jobBusy=false;jobState='done';page.updateStatus(await rpc.declare({method:'status'})());await page.refreshDiagnostics();
+      jobBusy=false;jobState='done';
+      tabHidden=true;
+      const busyBefore=rpcRequests;
+      await poller();
+      assert(rpcRequests===busyBefore && page.diagnosticButton.disabled,'Hidden pages leave a job running without polling');
+      tabHidden=false;await poller();
+      assert(!page.diagnosticButton.disabled && rpcRequests===busyBefore+2, 'Visible completion reads status and diagnostics once');
       assert(page.diagnosticRows.querySelector('.is-ok .ob-check-ok').textContent.includes('✓') && page.diagnosticRows.querySelector('.is-fail .ob-check-fail').textContent.includes('✕'),'Diagnostic outcomes have colored cards and text indicators');
       assert(getComputedStyle(page.diagnosticRows.querySelector('.is-ok')).borderLeftColor!==getComputedStyle(page.diagnosticRows.querySelector('.is-fail')).borderLeftColor,'Success and failure cards have different colors');
       assert(page.diagnosticRows.textContent.includes('83 мс') && logRequests===0,'Diagnostics does not fetch a collapsed journal');
       assert(page.diagnosticSummary.textContent==='1 из 2 пройдено' && page.healthBadge.textContent==='Требует внимания','Diagnostics and overview summaries reflect actual checks');
       assert(page.diagnosticRows.querySelector('details.is-ok') && !page.diagnosticRows.querySelector('details.is-ok').open,'Successful check details start collapsed');
       assert(page.diagnosticDetails.textContent.includes('Нет ответа'),'Backend diagnostic details retained');
-      page.selectTab('diagnostics');await poller();assert(logRequests===0,'Polling skips a collapsed journal');
+      page.selectTab('diagnostics');await page.diagnosticsPromise;
+      const priorState = page.lastStatus;
+      const recoveredState = { ...priorState, backend:'native', running:true, nativeInstalled:true,
+        nativeStatus: JSON.stringify({ active:'r3', generation:3, operation:10, result:'reconciled' }) };
+      const pendingState = { ...recoveredState, nativeStatus: JSON.stringify({ active:'r3', generation:3, operation:9,
+        result:'error', networkPending:true, error:{code:'firewall_failed',reason:'cannot acquire fw4 lock'} }) };
+      const beforeRecovery = rpcRequests;
+      page.updateStatus(pendingState); recoveryReply=recoveredState;
+      tabHidden=true;await poller();tabHidden=false;
+      assert(rpcRequests===beforeRecovery && page.nativeStatus.textContent.includes('fw4 lock'),'Hidden recovery must not poll');
+      await poller();await poller();
+      assert(rpcRequests===beforeRecovery+1 && page.nativeStatus.textContent.includes('reconciled') &&
+        !page.nativeStatus.textContent.includes('fw4 lock'),'Stale WAN error after successful recovery');
+      page.updateStatus(pendingState);recoveryReply=pendingState;
+      await poller();await poller();await poller();
+      assert(rpcRequests===beforeRecovery+2 && page.nativeStatus.textContent.includes('fw4 lock'),'Persistent WAN error needs one follow-up');
+      page.updateStatus(recoveredState);page.updateStatus(pendingState);
+      failStatus=true;await poller();failStatus=false;await poller();
+      assert(rpcRequests===beforeRecovery+3 && page.nativeStatus.textContent.includes('fw4 lock'),'Unavailable RPC must not cause background polling');
+      page.updateStatus(recoveredState);
+      page.updateStatus({ ...pendingState, nativeStatus:JSON.stringify({networkPending:true,error:{code:'firewall_busy'}}) });
+      await poller();assert(rpcRequests===beforeRecovery+3,'Ownership conflict must stay explicit');
+      recoveryReply=null;page.updateStatus(priorState);
+      const idleBefore=rpcRequests;
+      await poller();await poller();
+      assert(rpcRequests===idleBefore && logRequests===0,'An idle tab performs no RPC, including status and diagnostics');
+      page.statusRefresh.click();await handlerWork;
+      assert(rpcRequests===idleBefore+1 && diagnosticRequests.length===1,'A manual refresh reads status without running a probe');
       var logOpened=new Promise(resolve=>page.logDetails.addEventListener('toggle',resolve,{once:true}));
       page.logDetails.querySelector('summary').click();await logOpened;await page.logsPromise;
       assert(page.logText.textContent.includes('WARN') && logRequests>0,'Opening the journal loads its contents');
@@ -375,11 +412,32 @@ app.whenReady().then(async () => {
       assert(rejected, 'Unreadable saved profile must not silently become empty');
       const initial = new Function('view','rpc','fs','ui','poll','core','E','L','uci', ${JSON.stringify(source)})(view,rpc,fs,ui,{add:()=>{}},core,E,pageL,uci);
       initial.render([{ configured: false }, '', JSON.stringify({version:1,presetIds:['discord','telegram']})]);
+      window.firstRunPage = initial;
+      assert(initial.backend.value === 'native' && initial.legacyControls.hidden && !initial.nativeInstall.hidden,
+        'Fresh LuCI opens on Native and offers installation');
+      assert(page.backend.value === 'sing-box', 'Existing legacy settings have priority over the new default');
+      initial.updateStatus({configured:false,backend:'native',nativeInstalled:false});
+      await initial.save(false);
+      assert(notifications.at(-1).includes('Установите Obhod Native'), 'Do not silently switch to a different runtime');
+      initial.updateStatus({configured:false,backend:'native',nativeInstalled:true,nativeWireguard:true,version:'Obhod Native test'});
+      assert(initial.nativeInstall.hidden && initial.summaryCore.textContent==='Obhod Native', 'Home tile displays the installed engine');
+      initial.backend.value='sing-box'; initial.backend.dispatchEvent(new Event('change'));
+      assert(!initial.legacyControls.hidden && initial.nativeStatus.hidden, 'Manual choice is possible while stopped');
+      initial.cancelChanges();
+      assert(initial.backend.value==='native' && initial.legacyControls.hidden, 'Cancel restores the Native selector');
       assert(initial.profile.tunnels.length === 0 && initial.presetInputs.discord.checked && initial.presetInputs.telegram.checked, 'Installer defaults appear without bundled tunnels');
       assert(!initial.group.checked && !initial.ipv6.checked && !initial.presetInputs.youtube.checked, 'Fresh settings do not check every false boolean');
       const fullPage = new Function('view','rpc','fs','ui','poll','core','E','L','uci', ${JSON.stringify(source)})(view,rpc,fs,ui,{add:()=>{}},core,E,pageL,uci);
       fullPage.render([{coreFlavor:'sing-box',configured:false},'', '', {}, {},await rpc.declare({method:'coreVersions'})()]);
       assert(fullPage.protocols.value==='all' && fullPage.coreVersion.value==='1.13.21-obhod.5','A full core remains the selected flavor after page reload');
+      assert(fullPage.backend.value==='native', 'An unrelated installed sing-box package is not a saved choice');
+      const chosenPage = new Function('view','rpc','fs','ui','poll','core','E','L','uci', ${JSON.stringify(source)})(view,rpc,fs,ui,{add:()=>{}},core,E,pageL,uci);
+      chosenPage.render([{configured:false},'',JSON.stringify({version:1,backend:'sing-box',presetIds:[]})]);
+      assert(chosenPage.backend.value==='sing-box' && !chosenPage.legacyControls.hidden,'An explicit installation choice has priority');
+      const chosenNative = new Function('view','rpc','fs','ui','poll','core','E','L','uci', ${JSON.stringify(source)})(view,rpc,fs,ui,{add:()=>{}},core,E,pageL,uci);
+      chosenNative.render([{configured:true,backend:'native',nativeInstalled:true,running:true},JSON.stringify({...applied,backend:'native'}),JSON.stringify({version:1,backend:'sing-box',presetIds:[]})]);
+      assert(chosenNative.backend.value==='native' && chosenNative.backend.disabled && chosenNative.nativeInstall.disabled,
+        'Existing configuration wins over installer defaults and running service locks the selector');
       assert(!initial.dnsMode,'New installations do not offer legacy DNS');
       page.tunnelRows.forEach((row,index)=>{row.input.checked=index<2;}); page.updateAll();
       page.updateStatus({running:false,version:'sing-box version 1.13.21',coreFlavor:'sing-box-tiny',wireguard:false});
@@ -461,7 +519,7 @@ app.whenReady().then(async () => {
       page.saveButton.click(); await handlerWork;
       page.updateStatus({...page.lastStatus,subscriptionChecked:1796050000,subscriptionNext:1796060800});
       assert(page.subscriptionTimes.textContent.includes('Следующая проверка'),'The card shows the actual next due time');
-      return { domainTimings,domainEditor:true,coreVersions:true,coreRemoval:true,serviceRestart:true,diagnosticColors:true,nativeLoader, nativeDOM: !!nativeDOM, dnsSettings: true, dnsPool: true, interfaceDiscovery: true, serviceToggle: true, diagnostics: true, logs: true, routeLatency: true, selfUpdate: true, standaloneRPC: true, pollingRecovery: true, tabs: true, checkboxDefaults: true, presetCompatibility: true, serverSearch: true, selectAll: true, subscriptionImport: true, duplicates: true, routerConfig: true, validation: true, longNames: true, profileReadFailure: true, installerDefaults: true, protocolInstallation: true };
+      return { domainTimings,backendChoice:true,domainEditor:true,coreVersions:true,coreRemoval:true,serviceRestart:true,diagnosticColors:true,nativeLoader, nativeDOM: !!nativeDOM, dnsSettings: true, dnsPool: true, interfaceDiscovery: true, serviceToggle: true, diagnostics: true, logs: true, routeLatency: true, selfUpdate: true, standaloneRPC: true, idleRPC: true, pollingRecovery: true, wanRecovery: true, tabs: true, checkboxDefaults: true, presetCompatibility: true, serverSearch: true, selectAll: true, subscriptionImport: true, duplicates: true, routerConfig: true, validation: true, longNames: true, profileReadFailure: true, installerDefaults: true, protocolInstallation: true };
     })()`);
     console.log(`OPENWRT_UI_TEST ${JSON.stringify(result)}`);
     const screenshots = path.join(root, '.tmp', 'openwrt-ui-preview');
@@ -513,6 +571,28 @@ app.whenReady().then(async () => {
       fs.writeFileSync(path.join(screenshots,'rules-design-'+(dark?'dark':'light')+'.png'),(await window.webContents.capturePage()).toPNG());
       const sectionClip=await window.webContents.executeJavaScript('(()=>{const r=obhodPage.domainBulk.parentElement.getBoundingClientRect();return {x:Math.floor(r.x)-4,y:Math.floor(r.y)-4,width:Math.ceil(r.width)+8,height:Math.ceil(r.height)+8};})()');
       fs.writeFileSync(path.join(screenshots,'native-sections-'+(dark?'dark':'light')+'.png'),(await window.webContents.capturePage(sectionClip)).toPNG());
+    }
+    // Show the actual first-run selector separately from the legacy fixture.
+    const installedVersion = fs.readFileSync(path.join(root, 'openwrt/obhod/files/usr/share/obhod/version'), 'utf8').trim();
+    await window.webContents.executeJavaScript(`{
+      const first = window.firstRunPage;
+      document.getElementById('page').replaceChildren(first.root);
+      first.updateStatus({configured:false,backend:'native',nativeInstalled:false,legacyInstalled:false,
+        obhodVersion:${JSON.stringify(installedVersion)},running:false,enabled:false});
+      first.selectTab('protocols'); setObhodTestTheme(true); scrollTo(0,0);
+    }`);
+    for (const width of [1180, 390, 320]) {
+      window.setContentSize(width, 1000);
+      await paint();
+      const height = await window.webContents.executeJavaScript(`(()=>{
+        const p = window.firstRunPage, button = p.nativeInstall.getBoundingClientRect();
+        if (p.backend.value !== 'native' || p.nativeInstall.disabled || !button.width || !button.height ||
+            button.left < 0 || button.right > innerWidth || document.documentElement.scrollWidth > innerWidth)
+          throw Error('Native install action inaccessible at ' + innerWidth);
+        return Math.min(innerHeight,Math.ceil(p.root.getBoundingClientRect().bottom + 28));
+      })()`);
+      fs.writeFileSync(path.join(screenshots, 'native-first-'+width+'.png'),
+        (await window.webContents.capturePage({x:0,y:0,width,height})).toPNG());
     }
     clearTimeout(timeout); app.exit(0);
   } catch (error) { clearTimeout(timeout); console.error(error.stack || error); app.exit(1); }

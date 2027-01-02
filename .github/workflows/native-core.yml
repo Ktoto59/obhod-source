@@ -1,0 +1,66 @@
+name: Native Core (experimental)
+on:
+  push:
+    paths: ['obhod-core/**', '**/*native*', 'windows/src/**', 'shared/**', 'openwrt/**', '.github/workflows/native-core.yml']
+  pull_request:
+    paths: ['obhod-core/**', '**/*native*', 'windows/src/**', 'shared/**', 'openwrt/**', '.github/workflows/native-core.yml']
+permissions:
+  contents: read
+jobs:
+  loopback:
+    timeout-minutes: 40
+    env:
+      GOTOOLCHAIN: local
+      FULL: with_utls,with_gvisor,with_quic,with_wireguard,with_awg
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: obhod-core
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.10'
+          cache-dependency-path: obhod-core/go.sum
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: node --test ../test/native-client.test.js
+      - run: go mod verify && go vet ./... && CGO_ENABLED=0 go test -count=1 ./...
+      - run: CGO_ENABLED=0 go build -trimpath -buildvcs=false -o native.exe ./cmd/obhod-core
+      - run: python scripts/accept.py ./native.exe
+      - name: Full build and local DNS
+        run: |
+          export CGO_ENABLED=0
+          go vet -tags "$FULL" ./...
+          go test -count=1 -tags "$FULL" ./...
+          go build -trimpath -buildvcs=false -tags "$FULL" -o full.exe ./cmd/obhod-core
+          python scripts/accept.py ./full.exe
+          python scripts/check-demo.py ./full.exe
+          python scripts/dns-lab.py ./full.exe
+      - if: runner.os == 'Linux'
+        run: CGO_ENABLED=1 go test -race -count=1 -tags "$FULL" ./...
+      - if: runner.os == 'Linux'
+        name: Check disposable guest client and parsers
+        run: |
+          CGO_ENABLED=0 go vet -tags native_vm ./scripts/vmtest
+          CGO_ENABLED=0 go vet -tags native_bench ./scripts/routercheck ./scripts/vmbench
+          python -m compileall -q scripts
+          for pair in config:Parse config:SchemaView control:Inotify core:Index proxy:SocksDatagram ruleset:SRS transport:GRPC vision:VisionFrames; do
+            pkg=${pair%:*}
+            target=${pair#*:}
+            go test -tags "$FULL" -run '^$' -fuzz "^Fuzz${target}$" -fuzztime 5s -parallel 2 "./internal/$pkg"
+          done
+      - if: runner.os == 'Linux'
+        run: |
+          sh scripts/matrix.sh "$RUNNER_TEMP/matrix"
+          python scripts/notices.py "$RUNNER_TEMP/matrix" "$RUNNER_TEMP/notices"
+          sh scripts/build-router-check.sh "$RUNNER_TEMP/router-check"

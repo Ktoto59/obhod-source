@@ -1,0 +1,1 @@
+{"version":3,"rules":[{"domain":["only.example.org"],"domain_suffix":[".sub.invalid","protected.example.com"],"domain_keyword":["inner-word"],"domain_regex":["^re[0-9]+[.]invalid$"]},{"ip_cidr":["198.51.100.0/24","2001:db8:5::/48","203.0.113.3"]}]}

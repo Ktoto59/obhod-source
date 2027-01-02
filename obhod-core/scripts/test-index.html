@@ -1,0 +1,116 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'">
+<title>Обход · Реестр проверок Native Core</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#122c36;background:#f4f7f8;font:15px/1.5 system-ui,sans-serif}
+main{max-width:1460px;margin:auto;padding:38px clamp(15px,4vw,56px) 60px}
+header{display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-bottom:30px}
+header strong{display:flex;align-items:center;gap:12px;font-weight:680;letter-spacing:.01em}
+svg{background:#12464e;color:#b3f6df;padding:5px;border-radius:8px}a{color:#08605d;font-weight:600;text-underline-offset:4px}
+nav{display:flex;flex-wrap:wrap;gap:18px;font-size:14px}
+h1{font-size:clamp(28px,3.3vw,44px);line-height:1.1;letter-spacing:-.035em;margin:0 0 13px}
+p{max-width:900px;color:#435963;margin:0}
+.intro{display:flex;gap:12px 28px;align-items:center;justify-content:space-between;flex-wrap:wrap;margin-bottom:24px}
+#scenarios{color:#10453f;background:#e6f6f1;border-color:#8bbcb3;font-size:14px}
+#scenarios:hover{background:#dcf0e9}
+:focus-visible{outline:3px solid #138673;outline-offset:3px}
+button,input,select{font:inherit;color:inherit;background:white;border:1px solid #bdccd0;border-radius:7px;padding:8px 12px;min-height:42px}
+button,select{cursor:pointer}button:hover{border-color:#27655d}button{font-size:13px;font-weight:650;display:inline-flex;gap:8px;align-items:center}
+button[aria-pressed=true]{background:#143e48;color:#fff;border-color:#143e48}button b{font-variant-numeric:tabular-nums}
+.PASS{--tone:#0f6045;--bg:#dcf5e9;--dot:#27bc83}.FAIL{--tone:#902f2f;--bg:#ffe4e2;--dot:#fa736d}
+.NOT_RUN{--tone:#445b72;--bg:#e6edf5;--dot:#98aabe}.BLOCKED{--tone:#764807;--bg:#ffecc4;--dot:#dfa331}
+i{display:inline-block;border-radius:50%;width:9px;height:9px;background:var(--dot)}
+#filters,section{display:flex;flex-wrap:wrap;gap:9px;align-items:end}section{margin:16px 0}
+label{display:grid;gap:4px;font-weight:600;font-size:13px;flex:auto;min-width:0}label:first-child{flex:2 0 min(310px,100%)}
+input,select{font-size:15px;font-weight:400;width:100%;min-width:0}output{padding:9px 0;margin-left:auto;color:#445d6b;font-size:14px}
+.window{overflow:auto;max-height:68vh;border:1px solid #d9e3e6;border-radius:10px;background:white}
+table{border-collapse:separate;border-spacing:0;width:100%;text-align:left;font-size:14px}
+th{position:sticky;top:0;background:#e6edef;font-size:13px;color:#384e59;z-index:1}
+th,td{padding:12px 14px;border-bottom:1px solid #e1eaed}
+td:nth-child(5){min-width:310px;overflow-wrap:anywhere}td:nth-child(6){white-space:nowrap}
+td:nth-child(2),td:nth-child(3){max-width:210px;overflow-wrap:anywhere}
+tbody tr:hover{background:#f0f9f5}
+.tag{display:inline-block;color:var(--tone);background:var(--bg);font:700 12px/1.4 ui-monospace,monospace;padding:4px 8px;border-radius:5px}
+#empty{padding:30px}footer{margin-top:16px;color:#526975;font-size:14px}
+@media(min-width:1000px){
+section{display:grid;grid-template-columns:minmax(200px,1.33fr) minmax(0,1.12fr) minmax(0,1fr) minmax(0,1fr) auto}
+label{grid-template-columns:minmax(0,1fr)}
+td:nth-child(2){min-width:185px}
+}
+@media(min-width:701px) and (max-width:999px){
+section{display:grid;grid-template-columns:repeat(3,minmax(0,1fr)) auto}
+label:first-child{grid-column:1/-1}
+}
+@media(max-width:700px){main{padding-top:20px}.window{max-height:none;overflow:visible}table,tbody,td{display:block}thead{display:none}
+tr:not([hidden]){display:flex;flex-wrap:wrap;align-items:center;padding:14px;gap:6px 12px;border-bottom:1px solid #dce6e9}
+td{border:0;padding:0;font-size:13px}td:nth-child(5){width:100%;min-width:0;font-size:15px;font-weight:600}button{padding:6px 9px}
+td:nth-child(4){color:#506572}header{margin-bottom:20px}label{flex-basis:44%}label:first-child{flex-basis:100%}
+nav{gap:10px 17px}#filters{gap:6px}.intro{margin-bottom:18px}output{padding:6px 0}}
+</style>
+<main>
+<header><strong><svg width="34" height="34" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2a10 10 0 1 0 10 10M17 3l4 4m0-4L11 13l-4-4" stroke="currentColor" fill="none" stroke-width="2.4" stroke-linecap="round"/></svg>Обход / Native Core</strong>
+<nav><a href="CHECKS.tsv">Таблица TSV</a><a href="evidence.json">Сверка SHA-256</a><a href="../measurements/REPORT.md">Измерения</a></nav></header>
+<h1>Реестр проверок</h1>
+<div class="intro"><p>Приёмка проверяет смену выхода в Electron и LuCI с сохранением загрузки. В общий список входят также аварийные сценарии и тесты других ядер.</p>
+<button type="button" id="scenarios">Сценарии приёмки <b><!--scenarios--></b> →</button></div>
+<noscript>Для фильтров включите JavaScript или откройте таблицу TSV.</noscript>
+<div id="filters" aria-label="Результат"><!--buttons--><output aria-live="polite"></output></div>
+<section>
+<label>Поиск<input id="query" type="search" placeholder="Название, протокол или стенд"></label>
+<label>Стенд<select id="environment"><option value="">Все стенды</option></select></label>
+<label>Профиль<select id="build"><option value="">Все профили</option></select></label>
+<label>Набор<select id="suite"><option value="">Все наборы</option></select></label>
+<button type="button" id="reset">Сбросить</button>
+</section>
+<div class="window" tabindex="0">
+<table><thead><tr><th>Результат</th><th>Стенд</th><th>Профиль</th><th>Набор</th><th>Проверка</th><th>Источник</th></tr></thead>
+<tbody><!--rows--></tbody></table>
+<div id="empty" hidden>Совпадений нет. Измените условия поиска.</div>
+</div>
+<footer>Числа на кнопках учитывают все строки. PASS — проверка прошла. FAIL — условие не выполнено. NOT_RUN — проверка не запускалась. BLOCKED — предыдущий сбой помешал выполнить этот этап.</footer>
+</main>
+<script>
+const query = document.querySelector('#query');
+const buttons = [...document.querySelectorAll('#filters button')];
+const selectors = [...document.querySelectorAll('select')];
+const rows = [...document.querySelectorAll('tbody tr')].map(tr => {
+  const cells = [...tr.cells].map(td => td.textContent);
+  return {tr, cells, search:cells.slice(0,5).join(' ').toLowerCase()};
+});
+let state = '';
+function update() {
+  const terms = query.value.toLowerCase().trim().split(/\s+/);
+  let visible = 0;
+  for (const row of rows) {
+    row.tr.hidden = !!(state && row.tr.dataset.state !== state) ||
+      selectors.some((s,i) => s.value && s.value !== row.cells[i+1]) ||
+      !terms.every(token => row.search.includes(token));
+    if (!row.tr.hidden) visible++;
+  }
+  for (const b of buttons) b.setAttribute('aria-pressed',String(b.dataset.value === state));
+  document.querySelector('output').textContent = 'Показано ' + visible + ' из ' + rows.length;
+  document.querySelector('#empty').hidden = visible !== 0;
+  document.querySelector('.window').scrollTop = 0;
+}
+selectors.forEach((s,i) => {
+  const all = [...new Set(rows.map(r => r.cells[i+1]))].sort((a,b) => a.localeCompare(b,'ru'));
+  for (const value of all) s.add(new Option(value,value));
+  s.onchange = update;
+});
+for (const button of buttons) button.onclick = () => { state = button.dataset.value; update(); };
+query.oninput = update;
+function showSuite(value) {
+  query.value = state = '';
+  selectors.forEach(s => { s.value = ''; });
+  document.querySelector('#suite').value = value;
+  update();
+}
+document.querySelector('#reset').onclick = () => showSuite('');
+document.querySelector('#scenarios').onclick = () => showSuite('Приёмка');
+update();
+</script>
+</html>

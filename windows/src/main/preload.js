@@ -21,6 +21,12 @@ contextBridge.exposeInMainWorld('obhod', {
   parseTunnel: (text, name) => ipcRenderer.invoke('tunnel:parse', text, name),
   parseProxy: (text, name) => ipcRenderer.invoke('proxy:parse', text, name),
   importSubscription: (text, existing) => ipcRenderer.invoke('subscription:import', text, existing),
+  subscriptionStatus: () => ipcRenderer.invoke('subscription:status'),
+  attachSubscription: (url) => ipcRenderer.invoke('subscription:attach', url),
+  refreshSubscription: () => ipcRenderer.invoke('subscription:refresh'),
+  setSubscriptionInterval: (interval) => ipcRenderer.invoke('subscription:interval', interval),
+  detachSubscription: () => ipcRenderer.invoke('subscription:detach'),
+  onSubscriptionEvent: (listener) => ipcRenderer.on('subscription:event', (_event, status) => listener(status)),
   testTunnel: (tunnel) => ipcRenderer.invoke('tunnel:test', tunnel),
   presets: () => ipcRenderer.invoke('catalog:presets'),
   selectApplications: () => ipcRenderer.invoke('applications:select'),
@@ -33,6 +39,9 @@ contextBridge.exposeInMainWorld('obhod', {
   updateStatus: () => ipcRenderer.invoke('updater:status'),
   copyDiagnostics: (text) => ipcRenderer.invoke('diagnostics:copy', text),
   exportDiagnostics: (text) => ipcRenderer.invoke('diagnostics:export', text),
+  selectCore: (reset) => ipcRenderer.invoke('core:select', reset),
+  chooseBackend: (backend, flavor) => ipcRenderer.invoke('core:backend', backend, flavor),
+  rollback: () => ipcRenderer.invoke('engine:rollback'),
   engineVersion: () => ipcRenderer.invoke('diagnostics:engine-version'),
   onUpdateEvent: (listener) => {
     const wrapped = (_event, payload) => listener(payload);

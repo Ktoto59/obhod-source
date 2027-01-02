@@ -448,7 +448,19 @@ echo '{}'
                 content = content.replace('reload=0', 'reload=1')  # Reach finalization without modifying packages.
             self.write(work + '/' + ('worker' if name == 'update' else name), content)
         self.write(work+'/update-metadata.uc', 'print(\'{"available":false,"version":"0.1.18"}\');\n')
-        self.write('bin/uclient-fetch', '#!/bin/sh\nexit 0\n')
+        # Use secure-fetch with a local curl substitute. Never start an HTTP
+        # client or install packages to reach the worker's finalization path.
+        self.write('usr/bin/curl', """#!/bin/sh
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --doh-url) doh=$2; shift;;
+        --output) file=$2; shift;;
+    esac
+    shift
+done
+[ -n "$doh" ] && [ "$file" = /tmp/obhod-update.residual/release.json ] || exit 1
+echo '{}' > "$file"
+""")
         (self.lab/'var/lock/obhod-update.lock/work').write_text('/'+work+'\n')
         p = subprocess.Popen(['chroot', str(self.lab), '/'+work+'/worker', 'worker', 'check', token], start_new_session=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         def cleanup():
@@ -516,22 +528,28 @@ echo '{}'
         self.assertEqual(self.op('release', 'apply', new, os.getpid()).returncode, 0)
 
     def test_history_timestamp_is_measurement_time(self):
-        self.write('etc/obhod/settings.json', json.dumps({'profile': {'routing': {'failoverEnabled': True}, 'tunnels': [{'id':'b','name':'B'}]}}))
+        routing = {'failoverEnabled': True, 'activeTunnelId':'b'}
+        settings = {'profile': {'routing':routing, 'tunnels': [{'id':'b','name':'B'}]}}
+        self.write('etc/obhod/settings.json', json.dumps(settings))
         stamp = int(time.time()) - 601
         self.write('tmp/proxies', json.dumps({'proxies': {'proxy': {'now':'tunnel-b'}, 'tunnel-b': {'history':[{'time':time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime(stamp)), 'delay':83}]}}}))
         self.write('tmp/delay', '{"delay":42}')
-        def inspect(mode):
-            r = self.run_in('ucode', '/usr/libexec/obhod/inspect.uc', 'result', '/tmp/proxies', '/tmp/delay', mode)
+        def inspect(mode, *probe):
+            r = self.run_in('ucode', '/usr/libexec/obhod/inspect.uc', 'result', '/tmp/proxies', '/tmp/delay', mode, *probe)
             self.assertEqual(r.returncode, 0, r.stderr)
-            return json.loads(r.stdout)
-        for _ in range(2):
-            result = inspect('passive')
+            return json.loads(r.stdout)['route']
+        for mode in ['passive','passive','diagnose']:
+            result = inspect(mode)
             self.assertEqual(result['checkedAt'], stamp)
             self.assertGreater(result['receivedAt'], stamp)
             self.assertIsNone(result['diagnosedAt'])
-        result = inspect('diagnose')
-        self.assertGreater(result['checkedAt'], stamp)
-        self.assertEqual(result['diagnosedAt'], result['checkedAt'])
+            self.assertEqual(result['delay'], 83)
+        routing['failoverEnabled'] = False
+        self.write('etc/obhod/settings.json', json.dumps(settings))
+        finished = int(time.time())
+        self.assertIsNone(inspect('diagnose', str(finished), 'tunnel-a')['diagnosedAt'])
+        result = inspect('diagnose', str(finished), 'tunnel-b')
+        self.assertEqual((result['checkedAt'], result['diagnosedAt'], result['delay']), (finished, finished, 42))
 
     def test_history_fresh_stale_absent_offsets_and_server_switch(self):
         settings = {'profile': {'routing': {'failoverEnabled':True, 'failoverInterval':'5m'},
@@ -550,21 +568,26 @@ echo '{}'
                     'tunnel-b':{'history':[{'time':'2026-01-01T00:00:00Z','delay':12}]}}}))
                 r = self.run_in('ucode', '/usr/libexec/obhod/inspect.uc', 'result', '/tmp/proxies', '/tmp/delay', 'passive')
                 self.assertEqual(r.returncode, 0, r.stderr)
-                result = json.loads(r.stdout)
+                data = json.loads(r.stdout)
+                result = data['route']
                 self.assertEqual(result['name'], 'A')
                 self.assertEqual(result['maxAge'], 300)
-                self.assertEqual(result['known'], date not in ['missing','invalid'])
-                self.assertEqual(result['checkedAt'], None if date in ['missing','invalid'] else stamp-age)
-                if date == 'missing': self.assertTrue(result['ok'])
-                if delay == 0: self.assertFalse(result['ok'])
-                self.write('var/run/obhod/telemetry.json', json.dumps(result))
+                known = date not in ['missing','invalid']
+                when = stamp-age if known else None
+                self.assertEqual(result['checkedAt'], when if delay else None)
+                self.assertEqual(result['failedAt'], when if delay == 0 else None)
+                self.assertEqual(result['delay'], delay if known and delay else None)
+                self.write('var/run/obhod/telemetry.json', json.dumps(data))
                 status = self.rpc('status')
-                self.assertEqual(status['routeKnown'], result['known'])
+                self.assertEqual(status['routeKnown'], known)
+                self.assertEqual(status['routeOk'], bool(known and delay))
                 self.assertEqual(status['routeMaxAge'], '300')
+                (self.lab/'var/run/obhod/telemetry.json').unlink()
         data = json.loads((self.lab/'tmp/proxies').read_text()); data['proxies']['proxy']['now'] = 'tunnel-b'
         self.write('tmp/proxies', json.dumps(data))
         r = self.run_in('ucode', '/usr/libexec/obhod/inspect.uc', 'result', '/tmp/proxies', '/tmp/delay', 'passive')
-        result = json.loads(r.stdout)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        result = json.loads(r.stdout)['route']
         self.assertEqual((result['name'], result['delay']), ('B',12))
         self.assertLess(result['checkedAt'], stamp-300)
 
@@ -629,15 +652,28 @@ esac
         self.assertEqual(self.run_in('/sbin/uci','get','dhcp.main.server').stdout.strip(), '127.0.0.1#1053')
 
     def test_shell_and_ucode_syntax(self):
+        # Compile all socket users against the module for this userspace.
+        if self.manager == 'apk':
+            module = audit.ROOT/'.tmp/dns-policy-tools/usr/lib/ucode/socket.so'
+            digest = 'cb9e0e21506228ece2cd7afa77b38be8f99bf7258779178c0619e728dac7fa3e'
+        else:
+            module = audit.ROOT/'.tmp/openwrt-tools/socket-24.10.so'
+            digest = '930696c4c276f8238c1458caa07552d86d01451620e3c0a203b0de82bdf5558c'
+        binary = module.read_bytes()
+        self.assertEqual(audit.hashlib.sha256(binary).hexdigest(), digest)
+        (self.lab/'usr/lib/ucode/socket.so').write_bytes(binary)
         for path in (audit.BASE/'usr/libexec').rglob('*'):
             if not path.is_file(): continue
             script = '/' + str(path.relative_to(audit.BASE))
             if path.read_bytes().startswith(b'#!/bin/sh'):
                 r = self.run_in('/bin/sh','-n',script)
-            elif path.suffix == '.uc' and path.name != 'dns-pool.uc':
-                # The optional socket module is installed and exercised by the
-                # real pool integration/resource tests, outside this base lab.
-                r = self.run_in('ucode','-c','-o','/tmp/syntax.ucb',script)
+            elif path.suffix == '.uc':
+                source = script
+                if path.name == 'bootstrap-doh.uc':
+                    # Exports are legal in an imported module, not in a program.
+                    self.write('tmp/import.uc', f"import * as doh from '{script}';\n")
+                    source = '/tmp/import.uc'
+                r = self.run_in('ucode','-c','-o','/tmp/syntax.ucb',source)
             else: continue
             self.assertEqual(r.returncode, 0, (script,r.stderr))
 
@@ -646,4 +682,5 @@ if __name__ == '__main__':
     if '--opkg' in __import__('sys').argv:
         __import__('sys').argv.remove('--opkg')
         Residual.manager = 'opkg'
+    print('OpenWrt residual fixture ' + Residual.manager, file=__import__('sys').stderr)
     unittest.main(verbosity=2)

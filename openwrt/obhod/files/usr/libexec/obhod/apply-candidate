@@ -18,6 +18,51 @@ trap cleanup EXIT
 trap 'exit 130' INT TERM
 fail() { printf '%s\n' "$1"; exit 1; }
 
+backend=$(jsonfilter -i "$candidate" -e '@.backend' 2>/dev/null)
+prior=$(jsonfilter -i "$STATE" -e '@.backend' 2>/dev/null)
+case "$backend" in ''|sing-box|native) ;; *) fail 'Неизвестное ядро.' ;; esac
+if [ "$mode" = refresh ] && [ "${backend:-sing-box}" != "${prior:-sing-box}" ]; then
+    fail 'Профиль изменился. Обновление не может переключать ядро.'
+fi
+if [ "${backend:-sing-box}" != "${prior:-sing-box}" ] &&
+   { [ -e "$RUN/run-pid" ] || [ -e "$RUN/ready" ] || [ "$(uci -q get obhod.main.enabled)" = 1 ]; }; then
+    fail 'Перед сменой ядра выключите Обход.'
+fi
+if [ "$backend" = native ]; then
+    op=apply
+    [ "$mode" != refresh ] || op=refresh
+    /usr/libexec/obhod/native "$op" "$candidate" || exit 1
+    if [ "$requested_start" = true ] && [ ! -f "$RUN/ready" ]; then
+        "$CONTROL" start || fail 'Профиль сохранён. Не удалось включить Native, проверьте состояние службы.'
+    fi
+    exit 0
+fi
+
+# A stale tab must not undo a more recent Native edit on a stopped service.
+retire=
+if [ "$prior" = native ]; then
+    if [ -f /etc/obhod/native-intent.json ]; then
+        /usr/libexec/obhod/native recover || exit 1
+    fi
+    current=$(jsonfilter -i "$STATE" -e '@.nativeRevision' 2>/dev/null)
+    expected=$(jsonfilter -i "$candidate" -e '@.nativeRevision' 2>/dev/null)
+    [ -n "$current" ] && [ "$current" = "$expected" ] ||
+        fail 'Профиль Native изменился. Обновите страницу перед возвратом к sing-box.'
+    session=$(jsonfilter -i "$STATE" -e '@.nativeSession' 2>/dev/null)
+    case "$session" in *[!0-9a-f-]*|'') ;; *)
+        if printf '%s' "$session" | grep -Eq '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'; then
+            retire="/etc/obhod/native-$session.state"
+        fi ;;
+    esac
+    staged=$(mktemp "$RUN/legacy.XXXXXX") || exit 1
+    ucode -e 'import { readfile } from "fs";
+        let v=json(readfile(ARGV[0]));
+        delete v.nativeRevision; delete v.nativeSession; delete v.nativeActive; delete v.nativePending;
+        printf("%J\n",v);' "$candidate" > "$staged" && mv "$staged" "$candidate" || exit 1
+elif [ -n "$(jsonfilter -i "$candidate" -e '@.nativeRevision' 2>/dev/null)" ]; then
+    fail 'Профиль изменился. Откройте настройки ещё раз.'
+fi
+
 check=$(mktemp "$RUN/check.XXXXXX") || exit 1
 jsonfilter -i "$candidate" -e '@.config' > "$check" 2>/dev/null || exit 1
 if [ -x /usr/libexec/obhod/prepare-config ]; then
@@ -71,4 +116,10 @@ if [ "$requested_start" = true ] || { [ "$restart" = 1 ] && [ "$was_running" = 1
 		fi
 		fail 'Запуск не удался; предыдущие настройки возвращены.'
 	fi
+fi
+if [ -n "$retire" ]; then
+    # Only after success, when the old profile is no longer a rollback target.
+    # Never expand a wildcard on flash. Do not touch the FakeIP database.
+    sync && rm -f "$retire" /etc/obhod/native-previous.json /etc/obhod/native-confirmed.json \
+        "$RUN/native.state" "$RUN/native.json" "$RUN/native-start.json" "$RUN/native-last.json"
 fi

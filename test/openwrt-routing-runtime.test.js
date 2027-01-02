@@ -6,6 +6,7 @@ const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
+const { once } = require('node:events');
 const { parseProxyUri } = require('../shared/profile');
 const { defaultRouterProfile, generateRouterConfig } = require('../openwrt/lib/config');
 const binary = path.join(__dirname, '../windows/runtime/sing-box.exe');
@@ -56,16 +57,20 @@ test('router keeps a delayed domain on its proxy and leaves unrelated traffic di
     const config = generateRouterConfig(profile);
     config.log = { level: 'fatal' };
     config.experimental = {};
-    config.inbounds = [{ type: 'direct', tag: 'ip-client', listen: '127.0.0.1', listen_port: port, override_address: '127.0.0.1', override_port: targetPort }];
+    config.inbounds = [{ type: 'direct', network: 'tcp', tag: 'ip-client', listen: '127.0.0.1', listen_port: port, override_address: '127.0.0.1', override_port: targetPort }];
     // Loopback substitutes for a public target in this local network fixture.
     // Private-address policy is covered by the generator tests independently.
     config.route.rules = config.route.rules.filter(rule => !rule.ip_is_private);
     if (timeout) config.route.rules.find(rule => rule.action === 'sniff').timeout = timeout;
     const filename = path.join(directory, 'router.json'); fs.writeFileSync(filename, JSON.stringify(config));
-    const child = spawn(binary, ['run', '-c', filename], { windowsHide: true, stdio: 'ignore' });
+    const child = spawn(binary, ['run', '-c', filename], { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
+    let errors = '';
+    child.stderr.on('data', data => { errors += data; });
+    await once(child, 'spawn');
     try {
       let ready = false;
       for (let attempt = 0; attempt < 80 && !ready; attempt++) {
+        assert.equal(child.exitCode, null, errors);
         ready = await new Promise(resolve => { const s = net.connect(port, '127.0.0.1'); s.once('connect', () => { s.destroy(); resolve(true); }); s.once('error', () => resolve(false)); });
         if (!ready) await new Promise(resolve => setTimeout(resolve, 25));
       }
@@ -79,7 +84,9 @@ test('router keeps a delayed domain on its proxy and leaves unrelated traffic di
         assert.equal(proxyConnections, expectedProxyCount + 1, 'Unselected target stays direct');
       }
     } finally {
-      const exited = new Promise(resolve => child.once('exit', resolve)); child.kill(); await exited;
+      if (child.exitCode === null && child.signalCode === null) {
+        const exited = once(child, 'exit'); child.kill(); await exited;
+      }
     }
   }
   try {

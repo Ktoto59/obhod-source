@@ -198,17 +198,29 @@ class Audit(unittest.TestCase):
             if kind == 'update': self.assertFalse((self.lab/command[0].lstrip('/')).exists(), 'Orphan snapshot must be cleaned up')
 
     def test_legacy_failover_dns_is_migrated_only_in_ram(self):
-        for failover, custom, expected in [(True, False, '8.8.8.8'), (False, False, '10.8.0.1'), (True, True, '10.8.0.1')]:
+        for failover, custom, server in [(True, False, '10.8.0.1'), (False, False, '10.8.0.1'),
+                                         (True, True, '10.8.0.1'), (True, True, '9.9.9.9')]:
             state = {'profile': {'routing': {'failoverEnabled':failover, 'dnsResolverEnabled':custom}, 'tunnels':[]},
-                     'config': {'dns':{'servers':[{'tag':'proxy-dns','type':'udp','server':'10.8.0.1','detour':'proxy'},
-                                                 {'tag':'fake-dns','type':'fakeip'}]}, 'route':{'rules':[]}}}
+                     'config': {'inbounds': [{'type':'tun','tag':'tun-in'}],
+                                'outbounds': [{'type':'direct','tag':'direct'}],
+                                'dns':{'servers':[{'tag':'proxy-dns','type':'udp','server':server,'detour':'proxy'},
+                                                  {'tag':'fake-dns','type':'fakeip'}], 'rules':[]}, 'route':{'rules':[]}}}
             saved = self.write('etc/obhod/settings.json', json.dumps(state)).read_bytes()
             self.write('var/run/obhod/controller-secret', '11111111-2222-4333-8444-555555555555')
             r = self.run_in('/usr/bin/ucode', '/usr/libexec/obhod/prepare.uc')
             self.assertEqual(r.returncode, 0, r.stderr)
             prepared = json.loads((self.lab/'var/run/obhod/config.json').read_text())
-            self.assertEqual(prepared['dns']['servers'][0]['server'], expected)
-            self.assertEqual(prepared['dns']['servers'][0]['type'], 'tcp' if failover and not custom else 'udp')
+            proxy, = [s for s in prepared['dns']['servers'] if s['tag'] == 'proxy-dns']
+            # Plaintext legacy servers are always migrated to encrypted DNS.
+            expected = 'dns.quad9.net' if custom and server == '9.9.9.9' else '8.8.8.8'
+            self.assertEqual((proxy['type'], proxy['server'], proxy['path'], proxy['detour']),
+                             ('https', expected, '/dns-query', 'proxy'))
+            host = 'dns.google' if expected == '8.8.8.8' else expected
+            self.assertEqual(proxy['tls'], {'enabled':True, 'server_name':host})
+            if host == 'dns.quad9.net':
+                self.assertEqual(proxy['domain_resolver']['server'], 'bootstrap-dns')
+            else:
+                self.assertEqual(proxy['headers']['Host'], host)
             self.assertEqual((self.lab/'etc/obhod/settings.json').read_bytes(), saved)
 
     def test_identical_apply_skips_core_check(self):
@@ -342,22 +354,36 @@ case "$url" in */delay\?*) echo '{"delay":42}' > "$output";; *) cp /tmp/proxies 
             r = self.run_in('/usr/libexec/obhod/monitor', 'once')
             self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNotIn('/delay?', (self.lab/'tmp/http-calls').read_text())
-        telemetry = json.loads((self.lab/'var/run/obhod/telemetry.json').read_text())
-        self.assertEqual(telemetry['delay'], 83)
-        self.assertTrue(telemetry['ok'])
-        self.assertEqual(telemetry['name'], 'B')
+        path = self.lab/'var/run/obhod/telemetry.json'
+        calls = self.lab/'tmp/http-calls'
+        first = json.loads(path.read_text())['route']
+        self.assertEqual((first['name'], first['delay']), ('B', 83))
+        self.assertTrue(first['checkedAt'])
+        self.assertTrue(self.rpc('status')['routeOk'])
+        # A group owns the schedule, even during explicit diagnosis.
         self.assertEqual(self.run_in('/usr/libexec/obhod/monitor', 'diagnose').returncode, 0)
-        self.assertEqual((self.lab/'tmp/http-calls').read_text().count('/delay?'), 1)
+        self.assertEqual(calls.read_text().count('/delay?'), 0)
+        self.assertEqual(calls.read_text().count('/proxies\n'), 5)
+        route = json.loads(path.read_text())['route']
+        self.assertTrue(route['passiveGroup'])
+        self.assertEqual(route['checkedAt'], first['checkedAt'])
+        self.assertIsNone(route['diagnosedAt'])
         self.write('tmp/proxies', json.dumps({'proxies': {'proxy': {'now':'tunnel-b'}, 'tunnel-b': {'history':[]}}}))
-        self.run_in('/usr/libexec/obhod/monitor', 'once')
-        telemetry = json.loads((self.lab/'var/run/obhod/telemetry.json').read_text())
-        self.assertIsNone(telemetry['delay'])
-        self.assertTrue(telemetry['ok'], 'No latency sample is not a failed connection')
-        # Fixed mode has no built-in urltest. Preserve the previous single
-        # periodic probe rather than silently losing failure detection there.
+        self.assertEqual(self.run_in('/usr/libexec/obhod/monitor', 'once').returncode, 0)
+        route = json.loads(path.read_text())['route']
+        self.assertTrue(route['historyUnavailable'])
+        self.assertEqual((route['checkedAt'], route['delay']), (first['checkedAt'], 83))
+        self.assertIsNone(route['failedAt'], 'Absent history is not a failed connection')
+        self.assertEqual(calls.read_text().count('/delay?'), 0)
+        # A fixed route has no built-in health check.
         self.write('etc/obhod/settings.json', json.dumps({'profile': {'routing': {'activeTunnelId':'b', 'failoverEnabled':False}, 'tunnels':[{'id':'b','name':'B'}]}}))
-        self.run_in('/usr/libexec/obhod/monitor', 'once')
-        self.assertEqual((self.lab/'tmp/http-calls').read_text().count('/delay?'), 2)
+        for count, mode in enumerate(['once','diagnose'], 1):
+            self.assertEqual(self.run_in('/usr/libexec/obhod/monitor', mode).returncode, 0)
+            self.assertEqual(calls.read_text().count('/delay?'), count)
+            route = json.loads(path.read_text())['route']
+            self.assertEqual(route['delay'], 42)
+            self.assertTrue(route['probeOk'])
+            self.assertEqual(route['diagnosedAt'], route['checkedAt'] if mode == 'diagnose' else None)
 
 
 if __name__ == '__main__':

@@ -84,3 +84,63 @@ test('translates proxy authentication and connectivity failures into useful mess
   assert.match(service.explainProbeFailure(new Error('context deadline exceeded')), /не ответил вовремя/i);
   assert.doesNotMatch(service.explainProbeFailure(new Error('https://alice:secret@example.com')), /alice|secret/i);
 });
+
+// Check the state at configuration handoff, before the child can start.
+// The simulated write failure also exercises cleanup before "check".
+test('reserves both local probe ports through configuration and cleans up a failed write', async (t) => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const service = Object.create(SingBoxService.prototype);
+  service.findBinary = async () => process.execPath;
+  const createServer = net.createServer;
+  const servers = [];
+  t.mock.method(net, 'createServer', (...args) => {
+    const server = createServer(...args);
+    servers.push(server);
+    return server;
+  });
+  const write = fs.writeFileSync;
+  let folder, snapshot;
+  t.mock.method(fs, 'writeFileSync', (name, data, ...rest) => {
+    if (path.basename(name) !== 'probe.json') return write(name, data, ...rest);
+    folder = path.dirname(name);
+    const config = JSON.parse(data);
+    const controller = Number(config.experimental.clash_api.external_controller.split(':').at(-1));
+    const mixed = config.inbounds.find(i => i.type === 'mixed').listen_port;
+    const ports = servers.filter(s => s.listening).map(s => s.address().port);
+    snapshot = [controller !== mixed, ports.includes(controller), ports.includes(mixed), new Set(ports).size];
+    throw new Error('controlled failure writing probe');
+  });
+  t.after(() => {
+    for (const server of servers) if (server.listening) server.close();
+    if (folder && path.dirname(folder) === path.resolve(os.tmpdir()) &&
+        path.basename(folder).startsWith('obhod-tunnel-test-') && fs.existsSync(folder)) {
+      fs.rmdirSync(folder);
+    }
+  });
+  const tunnel = { id: 'probe', name: 'Probe', type: 'http', server: '127.0.0.1', serverPort: 12345 };
+  await assert.rejects(service.probeTunnel(tunnel, 'http://127.0.0.1:12346/'), /controlled failure writing probe/);
+  assert.deepEqual({ snapshot, open: servers.filter(s => s.listening).length, temporary: fs.existsSync(folder) },
+    { snapshot: [true, true, true, 3], open: 0, temporary: false });
+});
+
+test('rejects probe startup on a child error without waiting for the readiness timeout', async t => {
+  const { EventEmitter } = require('node:events');
+  const service = Object.create(SingBoxService.prototype);
+  const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter() });
+  const socket = Object.assign(new EventEmitter(), { setTimeout() {}, destroy() {} });
+  t.mock.method(net, 'createConnection', () => socket);
+  const ready = service.waitUntilReady(child, 2080);
+  try {
+    child.emit('error', new Error('start failed'));
+    await assert.rejects(ready, /start failed/);
+    assert.equal(child.listenerCount('error'), 0);
+    assert.equal(child.listenerCount('exit'), 0);
+    assert.equal(child.stdout.listenerCount('data'), 0);
+    assert.equal(child.stderr.listenerCount('data'), 0);
+  } finally {
+    child.emit('exit', 1);
+    await ready.catch(() => {});
+  }
+});

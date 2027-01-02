@@ -19,6 +19,14 @@ start_service() {
 		return 0
 	fi
 	/usr/libexec/obhod/control prepare || { /usr/libexec/obhod/dns restore-if-unready; return 1; }
+	if [ "$(jsonfilter -i /etc/obhod/settings.json -e '@.backend' 2>/dev/null)" = native ]; then
+		procd_open_instance main
+		procd_set_param command /usr/libexec/obhod/run-native
+		procd_set_param respawn 3600 3 5
+		procd_set_param term_timeout 15
+		procd_close_instance
+		return 0
+	fi
 	procd_open_instance bootstrap
 	procd_set_param command /usr/bin/sing-box run -c /var/run/obhod/bootstrap.json
 	procd_set_param respawn 3600 2 5
@@ -61,6 +69,10 @@ restart() {
 }
 
 reload_service() {
+	if [ "$(jsonfilter -i /etc/obhod/settings.json -e '@.backend' 2>/dev/null)" = native ]; then
+		/usr/libexec/obhod/native reload
+		return $?
+	fi
 	restart
 }
 

@@ -12,9 +12,30 @@ const { parseProxyUri } = require('../shared/profile');
 const { defaultRouterProfile, generateRouterConfig } = require('../openwrt/lib/config');
 const binary = process.env.OBHOD_TEST_CORE || path.join(__dirname, '../windows/runtime/sing-box.exe');
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+function dnsReady(log, port) {
+  return log.includes('inbound/direct[dns-in]: udp server started at 127.0.0.1:' + port + '\n') &&
+    log.includes('sing-box started (');
+}
+test('FakeIP fixture waits for its own UDP listener and completed startup', () => {
+  const tcp = 'inbound/mixed[mixed-in]: tcp server started at 127.0.0.1:1234\n';
+  const udp = 'inbound/direct[dns-in]: udp server started at 127.0.0.1:43210\n';
+  const done = 'sing-box started (0.02s)\n';
+  assert.equal(dnsReady(tcp,43210),false);
+  assert.equal(dnsReady(tcp+udp,43210),false);
+  assert.equal(dnsReady(tcp+done,43210),false);
+  assert.equal(dnsReady(tcp+udp+done,4321),false);
+  assert.equal(dnsReady(tcp+udp+done,43210),true);
+});
 async function listen(server) { server.listen(0, '127.0.0.1'); await once(server, 'listening'); return server.address().port; }
 async function bind(socket) { socket.bind(0, '127.0.0.1'); await once(socket, 'listening'); return socket.address().port; }
 async function reserve() { const s = net.createServer(), port = await listen(s); await new Promise(resolve => s.close(resolve)); return port; }
+async function reserveDNS() {
+  // An available TCP port can be excluded from the UDP pool on Windows.
+  const socket = dgram.createSocket('udp4');
+  const port = await bind(socket);
+  await new Promise(resolve => socket.close(resolve));
+  return port;
+}
 function reader(socket) {
   let buffer = Buffer.alloc(0), pending;
   socket.on('data', data => { buffer = Buffer.concat([buffer, data]); if (pending) pending(); });
@@ -83,21 +104,28 @@ test('FakeIP keeps TCP/UDP on the selected tunnel without SNI and preserves name
     const upstream = net.connect(targetPort, '127.0.0.1', () => { client.write('HTTP/1.1 200 Connection Established\r\n\r\n'); client.pipe(upstream).pipe(client); });
     upstream.on('error', () => client.destroy()); client.on('error', () => upstream.destroy()); client.once('close', () => upstream.destroy());
   });
-  const port = await reserve(), dnsIn = await reserve();
+  const port = await reserve(), dnsIn = await reserveDNS();
   async function start(udp = false) {
     const profile = defaultRouterProfile();
     profile.tunnels = [parseProxyUri(`${udp ? 'socks5' : 'http'}://127.0.0.1:${udp ? udpPort : proxyPort}#Fixture`)];
     profile.routing.activeTunnelId = profile.tunnels[0].id;
     profile.routing.localLists = [{ id: 'test', name: 'Selected', enabled: true, domains: ['selected.example'], cidrs: [] }];
     const config = generateRouterConfig(profile, { dnsMode: 'fakeip' });
-    config.inbounds = [{ type: 'mixed', tag: 'mixed-in', listen: '127.0.0.1', listen_port: port }, { type: 'direct', tag: 'dns-in', listen: '127.0.0.1', listen_port: dnsIn }];
+    // A successful TCP connect can precede the UDP bind. Never resend the
+    // first test datagram. Both readiness signals come from this child.
+    config.log = { level: 'info', timestamp: false };
+    config.inbounds = [{ type: 'mixed', tag: 'mixed-in', listen: '127.0.0.1', listen_port: port }, { type: 'direct', network: 'udp', tag: 'dns-in', listen: '127.0.0.1', listen_port: dnsIn }];
     config.experimental = { cache_file: { ...config.experimental.cache_file, path: path.join(directory, 'cache.db') } };
     config.dns.servers = config.dns.servers.map(s => s.type === 'fakeip' ? s : { type: 'udp', tag: s.tag, server: '127.0.0.1', server_port: dnsPort });
+    // The filter's wire behavior is exercised with ucode in the OpenWrt suite.
+    for (const rule of config.dns.rules) if (rule.server === 'filtered-fake-dns') rule.server = 'fake-dns';
     const filename = path.join(directory, 'config.json'); fs.writeFileSync(filename, JSON.stringify(config));
-    stderr = ''; child = spawn(binary, ['run', '-c', filename], { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
-    child.stderr.on('data', data => { stderr += data; });
+    stderr = ''; child = spawn(binary, ['run', '-c', filename], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    for (const stream of [child.stdout, child.stderr]) stream.on('data', data => { stderr += data; });
+    await once(child, 'spawn');
     for (let i = 0; i < 100; i++) {
       if (child.exitCode !== null) throw new Error(stderr);
+      if (!dnsReady(stderr.replaceAll('\r\n','\n'),dnsIn)) { await pause(25); continue; }
       const ready = await new Promise(resolve => { const s = net.connect(port, '127.0.0.1'); s.once('connect', () => { s.destroy(); resolve(true); }); s.once('error', () => resolve(false)); });
       if (ready) return;
       await pause(25);
@@ -106,7 +134,7 @@ test('FakeIP keeps TCP/UDP on the selected tunnel without SNI and preserves name
   }
   async function stop() {
     if (!child) return;
-    if (child.exitCode === null && child.signalCode === null) { const exited = once(child, 'exit'); child.kill(); await exited; }
+    if (child.pid && child.exitCode === null && child.signalCode === null) { const exited = once(child, 'exit'); child.kill(); await exited; }
     child = null;
   }
   async function tcp(ip, host) {

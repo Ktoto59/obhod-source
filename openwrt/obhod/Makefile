@@ -1,7 +1,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=obhod
-PKG_VERSION:=0.1.21
+PKG_VERSION:=0.1.22
 PKG_RELEASE:=1
 PKG_LICENSE:=Apache-2.0
 PKGARCH:=all
@@ -12,7 +12,7 @@ define Package/obhod
   SECTION:=net
   CATEGORY:=Network
   TITLE:=Obhod selective routing service
-  DEPENDS:=+firewall4 +kmod-tun +kmod-nft-tproxy +kmod-nft-queue +uclient-fetch +ca-bundle +jshn +jsonfilter +rpcd +rpcd-mod-file +ucode +ucode-mod-fs
+  DEPENDS:=+firewall4 +kmod-tun +kmod-nft-tproxy +kmod-nft-queue +uclient-fetch +ca-bundle +jshn +jsonfilter +rpcd +rpcd-mod-file +ucode +ucode-mod-fs +ucode-mod-socket
 endef
 
 define Package/obhod/conffiles
@@ -34,6 +34,7 @@ define Package/obhod/install
 	$(INSTALL_DIR) $(1)/usr/share/obhod
 	$(INSTALL_DATA) ./files/usr/share/obhod/version $(1)/usr/share/obhod/version
 	$(INSTALL_DATA) ./files/usr/share/obhod/core-catalog.json $(1)/usr/share/obhod/core-catalog.json
+	$(INSTALL_DATA) ./files/usr/share/obhod/native-packages.tsv $(1)/usr/share/obhod/native-packages.tsv
 endef
 
 define Package/obhod/postinst

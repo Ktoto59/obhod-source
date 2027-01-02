@@ -4,9 +4,6 @@ html:has(.app-shell.home-active), body:has(.app-shell.home-active) { height: 100
 .app-shell.home-active > main { height: 100vh; padding-bottom: 28px; }
 .view#view-home { height: 100%; min-height: 0; overflow: hidden; }
 #view-home.active { display: flex; flex-direction: column; }
-#view-home .connection-hero { flex: 1; min-height: 0; }
-#view-home .connection-overview { flex: 0 0 auto; margin-bottom: 6px; }
-#view-home .tunnel-visual { width: 208px; height: 208px; flex-shrink: 0; }
 #view-home .update-banner { flex-shrink: 0; }
 .settings-tabs[hidden], .routing-save-bar[hidden] { display: none; }
 .nav-item { display: flex; align-items: center; font-size: 13px; }
@@ -36,8 +33,72 @@ html:has(.app-shell.home-active), body:has(.app-shell.home-active) { height: 100
 .backup-error { color: var(--red); font-size: 13px; }
 .backup-summary { padding: 15px; margin: 15px 0; border: 1px solid var(--line); border-radius: 10px; white-space: pre-line; line-height: 1.8; }
 .review-required { display: block; color: #e9c875; font-size: 12px; margin-top: 6px; }
-@media (max-height: 720px) {
-  #view-home .tunnel-visual { width: 172px; height: 172px; }
-  #view-home.has-update-banner .tunnel-visual { width: 146px; height: 146px; }
-  .app-shell.home-active > main { padding-top: 24px; padding-bottom: 20px; }
+
+.subscription-panel {
+  border-bottom: 1px solid var(--line);
+  display: grid;
+  gap: 8px;
+  justify-items: start;
+  margin-bottom: 14px;
+  padding-bottom: 14px;
 }
+
+.subscription-panel p { margin: 0; }
+
+.subscription-panel #subscriptionSettings:not([hidden]) {
+  display: grid;
+  gap: 10px;
+  width: 100%;
+}
+
+.subscription-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+/* Connections */
+#settings-tunnels [hidden], #settings-core [hidden] { display: none !important; }
+#settings-tunnels > header { align-items: center; flex-wrap: wrap; gap: 14px; }
+#settings-tunnels .header-actions, #serverActions, #settings-core .header-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+#settings-failover { margin: 0 0 18px; padding: 16px 20px; display: flex; align-items: center; flex-wrap: wrap; gap: 12px; }
+#settings-failover > label { flex: 1; margin: 0; min-width: 280px; display: flex; align-items: center; gap: 13px; }
+#settings-failover > label small { display: block; margin-top: 4px; color: var(--muted); font-size: 12px; }
+#settings-failover #failoverEnabled { min-width: 38px; max-width: 38px; appearance: none; width: 38px; height: 22px; flex: none; border-radius: 14px; padding: 3px; background: #41515e; border: none; margin: 0; cursor: pointer; }
+#failoverEnabled::before { content: ""; display: block; width: 16px; height: 16px; background: white; border-radius: 50%; }
+#settings-failover #failoverEnabled:checked { background: var(--green); }
+#failoverEnabled:checked::before { transform: translateX(16px); background: #0a3025; }
+#failoverEnabled:disabled { opacity: .55; cursor: default; }
+#settings-failover > details[open] { flex-basis: 100%; min-width: 0; }
+#settings-failover summary, #serverDetails summary { font-size: 13px; cursor: pointer; color: var(--green); }
+#settings-failover details[open] > summary, #serverDetails[open] summary { margin-bottom: 16px; }
+.tunnel-layout:has(#tunnelEditor[hidden]) { grid-template-columns: 1fr; }
+.tunnel-layout:has(#tunnelEditor[hidden]) .panel-title { display: none; }
+#tunnelEmpty b { font-size: 18px; }
+#tunnelEmpty p { font-size: 14px; margin: 10px auto; max-width: 440px; line-height: 1.6; }
+.source-heading { font-size: 12px; color: var(--muted); margin: 12px 0 2px; }
+#serverDetails { margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--line); }
+#settings-failover > label.check { padding: 0; }
+#subscriptionTitle { color: var(--green); font-size: 13px; cursor: pointer; }
+#subscriptionSettings { margin-top: 12px; font-size: 13px; }
+#tunnelCards .tunnel-card { text-align: left; height: auto; white-space: normal; }
+
+#settings-core p, #proxyImportHint { font-size: 13px; color: var(--muted); line-height: 1.6; overflow-wrap: anywhere; }
+#settings-core .header-actions { margin-top: 20px; }
+#settings-core > .panel + .panel { margin-top: 16px; }
+#settings-core .backend-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(290px, 100%), 1fr)); gap: 16px; }
+#settings-core .backend-fields label { min-width: 0; }
+#settings-core .backend-fields select { width: 100%; text-overflow: ellipsis; }
+#settings-core #backendHint { margin: 14px 0 0; }
+#settings-core #backendHint.warning { color: #ffcc96; }
+#settings-core .core-heading { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+#settings-core .core-heading h2 { margin: 0; }
+#nativeState { color: var(--muted); font-size: 13px; display: inline-flex; align-items: center; gap: 7px; }
+#nativeState::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+#nativeState.online { color: var(--mint); }
+#settings-core #nativeStatus { color: var(--text); }
+#nativeDiagnostics summary { cursor: pointer; font-size: 13px; color: var(--green); }
+#nativeRevisions { font-variant-numeric: tabular-nums; white-space: pre-line; }
+#nativeRollback { margin-top: 8px; }
+#proxyUri { -webkit-text-security: disc; }
+#tunnelCards, #tunnelCards > *, .tunnel-layout > * { min-width: 0; overflow-wrap: anywhere; }

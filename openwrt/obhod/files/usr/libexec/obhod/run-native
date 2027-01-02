@@ -1,0 +1,71 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+# procd tracks only this worker. No procd file trigger, bootstrap or DNS helper.
+umask 077
+RUN=/var/run/obhod
+BASE=/usr/libexec/obhod
+CORE=/usr/bin/obhod-core
+ucode "$BASE/operation.uc" begin-worker "$$" || exit 1
+child=
+cleanup() {
+    rm -f "$RUN/ready"
+    "$BASE/dns" restore-unless-held
+    if [ -n "$child" ]; then kill "$child" 2>/dev/null; wait "$child" 2>/dev/null; fi
+    [ "$(cat "$RUN/run-pid" 2>/dev/null)" != "$$" ] || rm -f "$RUN/run-pid"
+}
+trap cleanup EXIT
+trap 'exit 143' TERM INT
+wait_for_stop() {
+    # procd must be able to terminate the worker even while stop holds FD 7.
+    while :; do
+        ucode -e 'import { fdopen } from "fs"; let lease = fdopen(7, "a"); if (!lease) exit(1); if (!lease.lock("xn")) exit(75);'
+        case "$?" in
+            0) return 0 ;;
+            75)
+                [ -z "$child" ] || kill -0 "$child" 2>/dev/null || return 1
+                sleep 1 ;;
+            *) return 1 ;;
+        esac
+    done
+}
+# A respawn can arrive while stop is already restoring DNS. Don't launch
+# another core and rebuild the TUN in that window. Release FD 7 immediately
+# so an incoming stop need not wait for preparation or network recovery.
+wait_for_stop 7>/var/lock/obhod-native-dns.guard || exit 1
+if [ -f "$RUN/native.confirm" ]; then
+    rm -f "$RUN/native.confirm" || exit 1
+    set -- -confirm-pending
+else
+    # A respawn recovers the active journal, never a pending mixed update.
+    "$BASE/native" prepare || exit 1
+    set --
+fi
+state=$(cat "$RUN/native.state") || exit 1
+"$CORE" run -managed -parent "$$" -config "$RUN/native.json" -state "$state" "$@" > "$RUN/native-start.json" 2>/dev/null &
+child=$!
+attempt=0
+while [ "$attempt" -lt 25 ]; do
+    kill -0 "$child" 2>/dev/null || {
+        printf 'Не удалось запустить Native. %s %s\n' "$(jsonfilter -i "$RUN/native-start.json" -e '@.error.path')" "$(jsonfilter -i "$RUN/native-start.json" -e '@.error.reason')" > "$RUN/error"
+        exit 1
+    }
+    if [ -s "$RUN/native-start.json" ] && [ "$("$CORE" status 2>/dev/null | jsonfilter -e '@.pid')" = "$child" ]; then break; fi
+    sleep 1
+    attempt=$((attempt + 1))
+done
+[ "$attempt" -lt 25 ] || exit 1
+"$BASE/native" recover || exit 1
+publish_dns() {
+    # A stop may have arrived after preparation began. Serialize both halves
+    # of publication and never pass FD 7 to a helper or watchdog.
+    wait_for_stop || return 1
+    "$BASE/dns" guard "$$" 7>&- && "$BASE/dns" ready "$$" 7>&-
+}
+publish_dns 7>/var/lock/obhod-native-dns.guard || {
+    echo 'Не удалось настроить DNS для Native.' > "$RUN/error"
+    exit 1
+}
+wait "$child"
+result=$?
+child=
+exit "$result"
