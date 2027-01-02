@@ -124,6 +124,9 @@ app.whenReady().then(async () => {
           return {ok:true};
         }
         if(spec.method==='diagnose') {diagnosticRequests.push(true);jobBusy=true;jobState='running';return {ok:true};}
+        if(spec.method==='diagnostics' && diagnosticRequests.length>1) return {checks:[
+          {name:'Перехват трафика',ok:true},{name:'DNS роутера',ok:true},
+          {name:'Проверка через выбранное подключение',ok:null},{name:'FakeIP через DNS роутера',ok:true}]};
         if(spec.method==='diagnostics') return {checks:[{name:'HTTPS через подключение',ok:true,message:'83 мс'},{name:'DNS',ok:false,message:'Нет ответа'}],note:'Проверьте шлюз клиента.'};
         if(spec.method==='logs') {logRequests++;return {text:logBody};}
         if(spec.method==='clearLogs') {logBody='';return {ok:true};}
@@ -359,8 +362,18 @@ app.whenReady().then(async () => {
       const idleBefore=rpcRequests;
       await poller();await poller();
       assert(rpcRequests===idleBefore && logRequests===0,'An idle tab performs no RPC, including status and diagnostics');
-      page.statusRefresh.click();await handlerWork;
-      assert(rpcRequests===idleBefore+1 && diagnosticRequests.length===1,'A manual refresh reads status without running a probe');
+      page.selectTab('overview');
+      page.statusRefresh.click();await page.diagnosticRequest;
+      assert(page.statusRefresh.disabled && page.diagnosticButton.disabled && page.healthBadge.textContent==='Идёт проверка','Overview indicates progress');
+      page.statusRefresh.click();
+      assert(diagnosticRequests.length===2,'Overview starts one diagnostic job even on repeated clicks');
+      jobBusy=false;jobState='done';await poller();
+      assert(!page.statusRefresh.disabled && page.healthBadge.textContent==='Ожидается замер' &&
+        page.healthRows.textContent.includes('Проверка через выбранное подключение') &&
+        !page.healthRows.textContent.includes('FakeIP') && page.healthRows.querySelectorAll('.ob-check-ok').length===3,
+        'Overview reads the fresh Native report and shows service, DNS, interception and route');
+      const afterRefresh=rpcRequests;await poller();
+      assert(rpcRequests===afterRefresh,'Overview becomes idle after manual diagnostics');
       var logOpened=new Promise(resolve=>page.logDetails.addEventListener('toggle',resolve,{once:true}));
       page.logDetails.querySelector('summary').click();await logOpened;await page.logsPromise;
       assert(page.logText.textContent.includes('WARN') && logRequests>0,'Opening the journal loads its contents');

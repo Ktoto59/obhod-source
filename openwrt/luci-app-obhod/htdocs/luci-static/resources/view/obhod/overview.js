@@ -249,7 +249,7 @@ return view.extend({
     this.healthNote=E('span',{'class':'ob-help'},'Запустите проверку в диагностике.');
     this.diagnosticDetails=E('div',{'class':'ob-diagnostic-details'});
     this.diagnosticMessage = E('p',{'class':'ob-help','aria-live':'polite'},'Проверка использует сохранённые настройки.');
-    this.diagnosticButton = E('button',{type:'button','class':'cbi-button ob-button ob-primary',click:ui.createHandlerFn(this,function(){return self.runDiagnostics();})},'Проверить работоспособность');
+    this.diagnosticButton = E('button',{type:'button','class':'cbi-button ob-button ob-primary',click:function(){return self.runDiagnostics();}},'Проверить работоспособность');
     this.logText = E('pre',{'class':'ob-log','aria-label':'Журнал Обхода'},'Журнал пока пуст.');
     this.interval = E('select', {}, ['10s','15s', '30s', '1m', '3m', '5m', '10m', '15m'].map(function(value) { return E('option', { value: value }, value); }));
     this.interval.value = this.profile.routing.failoverInterval || '30s';
@@ -329,7 +329,7 @@ return view.extend({
     function jump(tab, title) { return E('button', { type: 'button', 'class': 'cbi-button ob-button ob-button-sm', click: function() { self.selectTab(tab); } }, title + ' →'); }
     function kv(title,value){return E('div',{'class':'ob-kv'},[E('span',{},title),value]);}
     this.statusRefresh = E('button', { type:'button', 'class':'cbi-button ob-button ob-button-sm',
-      click:ui.createHandlerFn(this, function() { return self.refreshStatus(); }) }, 'Обновить состояние');
+      click:function() { return self.refreshOverview(); } }, 'Обновить состояние');
     this.panels.overview.appendChild(E('div',{'class':'ob-columns'},[
       card('Активный маршрут','',[
         E('div',{'class':'ob-route-line'},[E('span',{'class':'ob-route-icon'},routeIcon()),
@@ -506,7 +506,7 @@ return view.extend({
       if (self.lastStatus !== before) return;
       self.updateStatus(value);
       if (before.jobBusy && !self.lastStatus.jobBusy && before.jobAction === 'diagnostics')
-        return self.refreshDiagnostics();
+        return self.readDiagnosticResult();
     }).catch(function() {
       if (self.lastStatus !== before) return;
       self.statusDetail.textContent = before.updateBusy ? 'Переподключаемся после обновления…' : 'Не удалось получить состояние. Повторите запрос.';
@@ -586,7 +586,6 @@ return view.extend({
       ? 'Перед сменой ядра выключите Обход кнопкой вверху.' : 'После установки сохраните настройки и включите Обход.';
     this.updateSummary();
     this.updateControls();
-    this.diagnosticButton.disabled = !!(value.coreBusy || value.updateBusy || value.jobBusy);
     this.diagnosticMessage.textContent = value.jobMessage || 'Проверка использует сохранённые настройки.';
     this.renderHealth();
   },
@@ -639,7 +638,7 @@ return view.extend({
     this.updateSubscription(state, busy);
     this.dnsPrepareHint.textContent = state.dnsPoolReady ? 'Компонент DNS готов.' : 'Для DNS один раз установите небольшой дополнительный компонент из репозитория OpenWrt.';
     this.operationNotice.hidden=!busy || (!state.coreBusy && !state.updateBusy && state.jobAction === 'subscription-refresh');
-    this.operationTitle.textContent=state.coreBusy?(state.coreAction==='remove'?'Удаление ядра':'Установка ядра протоколов'):state.updateBusy?'Обновление Обхода':state.jobAction==='restart'?'Перезапуск службы':'Операция службы';
+    this.operationTitle.textContent=state.coreBusy?(state.coreAction==='remove'?'Удаление ядра':'Установка ядра протоколов'):state.updateBusy?'Обновление Обхода':state.jobAction==='restart'?'Перезапуск службы':state.jobAction==='diagnostics'?'Проверка работоспособности':'Операция службы';
     this.operationMessage.textContent=((state.coreBusy?state.coreMessage:state.updateBusy?state.updateMessage:state.jobMessage) || 'Выполняется операция…')
       + (state.coreBusy?' Переключение разделов и редактирование доступны. Сохранить настройки и включить службу можно после установки.':'');
     var installing = !!state.updateBusy || state.updateState === 'running';
@@ -740,19 +739,47 @@ return view.extend({
     this.updateDnsFields();
   },
 
-  runDiagnostics: function() {
+  refreshOverview: function() {
     var self=this;
-    if(this.dirty) { ui.addNotification(null,E('p',{},'Сначала сохраните изменения: диагностика проверяет применённые настройки.'),'info'); return Promise.resolve(); }
-    return this.operation(function(){return diagnose();}).then(function(ok){
-      if (ok && !self.lastStatus.jobBusy) return self.refreshDiagnostics();
+    if(this.lastStatus.running) return this.runDiagnostics();
+    // The service may have been started from another session while this tab was idle.
+    return this.refreshStatus().then(function(){
+      if(self.lastStatus.running) return self.runDiagnostics();
     });
+  },
+
+  runDiagnostics: function() {
+    var self=this, state=this.lastStatus;
+    if(this.diagnosticRequest || state.coreBusy || state.updateBusy || state.jobBusy) return Promise.resolve();
+    if(this.dirty) { ui.addNotification(null,E('p',{},'Сначала сохраните изменения: диагностика проверяет применённые настройки.'),'info'); return Promise.resolve(); }
+    this.diagnosticRequest=this.operation(function(){return diagnose();},'Запускаем проверку…').then(function(ok){
+      if(ok && !self.lastStatus.jobBusy) return self.readDiagnosticResult();
+    }).finally(function(){
+      self.diagnosticRequest=null;
+      self.renderHealth();
+    });
+    this.renderHealth();
+    return this.diagnosticRequest;
+  },
+
+  readDiagnosticResult: function() {
+    if(this.lastStatus.jobState==='error') {
+      this.diagnosticError=this.lastStatus.jobMessage || 'Не удалось выполнить проверку.';
+      this.renderHealth();
+      return;
+    }
+    // A read started before the job finished may still contain the previous report.
+    var self=this;
+    return this.diagnosticsLoading ? this.diagnosticsPromise.then(function(){ return self.refreshDiagnostics(); }) : this.refreshDiagnostics();
   },
 
   refreshDiagnostics: function() {
     var self=this;
     if(this.diagnosticsLoading) return this.diagnosticsPromise;
     this.diagnosticsLoading=true;
+    this.renderHealth();
     this.diagnosticsPromise=diagnostics().then(function(result){
+      self.diagnosticError='';
       self.lastDiagnostics=result;
       self.diagnosticRows.replaceChildren();
       self.diagnosticDetails.replaceChildren();
@@ -770,7 +797,9 @@ return view.extend({
       if(!checks.length)self.diagnosticRows.appendChild(E('p',{'class':'ob-help'},'Проверка ещё не выполнена.'));
       if(result.note) self.diagnosticRows.appendChild(E('p',{'class':'ob-note'},result.note));
       self.renderHealth();
-    }).catch(function(){self.diagnosticMessage.textContent='Не удалось прочитать диагностику. Повторите запрос.';}).finally(function(){self.diagnosticsLoading=false;});
+    }).catch(function(){
+      self.diagnosticError=self.diagnosticMessage.textContent='Не удалось прочитать диагностику. Повторите запрос.';
+    }).finally(function(){self.diagnosticsLoading=false; self.renderHealth();});
     return this.diagnosticsPromise;
   },
 
@@ -779,15 +808,28 @@ return view.extend({
     this.healthRows.replaceChildren();
     this.healthRows.appendChild(E('div',{'class':'ob-health-item'},[
       E('span',{'class':state.running?'ob-check-ok':'ob-help'},state.running?'✓':'○'),E('span',{},state.running?'Служба активна':'Служба выключена')]));
-    var relevant=checks.filter(function(check){return /DNS|Перехват|HTTPS/i.test(check.name);}).slice(0,3);
-    if(!relevant.length)relevant=[{name:'DNS роутера'},{name:'Перехват трафика'},{name:'HTTPS через подключение'}];
+    var relevant=[
+      checks.find(function(check){return check.name==='DNS роутера' || check.name==='DNS';}) || {name:'DNS роутера'},
+      checks.find(function(check){return check.name==='Перехват трафика';}) || {name:'Перехват трафика'},
+      checks.find(function(check){return check.name==='HTTPS через подключение' || check.name==='Проверка через выбранное подключение';})
+        || {name:state.backend==='native'?'Проверка через выбранное подключение':'HTTPS через подключение'}
+    ];
     relevant.forEach(function(check){this.healthRows.appendChild(E('div',{'class':'ob-health-item'},[
       E('span',{'class':check.ok===true?'ob-check-ok':check.ok===false?'ob-check-fail':'ob-help'},check.ok===true?'✓':check.ok===false?'✕':'○'),E('span',{},check.name)]));},this);
     var failed=checks.some(function(check){return check.ok===false;});
     var pending=checks.some(function(check){return check.ok==null;});
+    var checking=!!(this.diagnosticRequest || this.diagnosticsLoading || (state.jobBusy && state.jobAction==='diagnostics'));
+    this.statusRefresh.disabled=this.diagnosticButton.disabled=!!(checking || state.coreBusy || state.updateBusy || state.jobBusy);
+    this.statusRefresh.textContent=checking?'Проверяем…':'Обновить состояние';
+    if(checking || this.diagnosticError) {
+      this.healthBadge.classList.remove('ob-badge-green');
+      this.healthBadge.textContent=checking?'Идёт проверка':'Ошибка проверки';
+      this.healthNote.textContent=checking?'Обновляем результаты…':this.diagnosticError;
+      return;
+    }
     this.healthBadge.textContent=!state.running?'Служба выключена':!checks.length?'Нет результатов':failed?'Требует внимания':pending?'Ожидается замер':'Проверки пройдены';
     this.healthBadge.classList.toggle('ob-badge-green',!!state.running && checks.length>0 && !failed && !pending);
-    this.healthNote.textContent=checks.length?(result.checkedAt?'Последняя диагностика: '+this.formatSystemTime(result.checkedAt,true):'Результаты последней диагностики'):'DNS и HTTPS ещё не проверены. Откройте диагностику.';
+    this.healthNote.textContent=checks.length?(result.checkedAt?'Последняя диагностика: '+this.formatSystemTime(result.checkedAt,true):'Результаты последней диагностики'):'DNS и подключение ещё не проверены.';
   },
 
   configureSystemTime: function(settings) {
@@ -1379,9 +1421,9 @@ return view.extend({
     }).catch(function(error) { ui.addNotification(null, E('p', {}, error.message), 'error'); });
   },
 
-  operation: function(call) {
+  operation: function(call, message) {
     var self = this;
-    ui.showModal('Обход', [E('p', { 'class': 'spinning' }, 'Применяем настройки…')]);
+    ui.showModal('Обход', [E('p', { 'class': 'spinning' }, message || 'Применяем настройки…')]);
     return call().then(function(result) {
       if (!result.ok) throw new Error(result.error || 'Операция не завершена.');
       self.awaitingStatus = true;
