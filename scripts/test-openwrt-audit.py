@@ -166,6 +166,33 @@ class Audit(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual((stage/'usr/share/obhod/core-catalog.json').read_bytes(), (BASE/'usr/share/obhod/core-catalog.json').read_bytes())
 
+    def test_update_version_compatibility(self):
+        release = dict(version='0.1.22', tag='openwrt-v0.1.22', bundleSha256='a' * 64,
+                       bundleUrl='https://api.github.com/repos/Ktoto59/obhod-releases/releases/assets/123')
+
+        def parse(current, **fields):
+            self.write('usr/share/obhod/version', current + '\n')
+            self.write('tmp/release.json', json.dumps({**release, **fields}))
+            return self.run_in('/usr/bin/ucode', '/usr/libexec/obhod/update-metadata.uc', '/tmp/release.json')
+
+        for installed, newer in [('0.1.21', True), ('0.1.21.1', True), ('0.1.21.15', True),
+                                 ('0.1.22', False), ('0.1.22.1', False), ('0.1.23.1', False),
+                                 ('0.1.9.99999', True), ('0.2.0.0', False), ('1.0.0', False)]:
+            with self.subTest(installed=installed):
+                result = parse(installed)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                expected = dict(installedVersion=installed, available=newer, version=release['version'],
+                                bundleUrl=release['bundleUrl'], bundleSha256=release['bundleSha256'])
+                self.assertEqual(json.loads(result.stdout), expected)
+        for invalid in ['', '0.1', '0.1.21.', '0.1.21.01', '0.1.21.1.0', '0.1.21.100000',
+                        '0.1.21.test', '0.1.21.-1', '0.01.21.1', '0.1.00021.1']:
+            with self.subTest(invalid=invalid):
+                self.assertNotEqual(parse(invalid).returncode, 0)
+        for override in [dict(version='0.1.22.1', tag='openwrt-v0.1.22.1'), dict(tag='openwrt-v0.1.23'),
+                         dict(bundleSha256='bad'), dict(bundleUrl='https://example.org/file')]:
+            with self.subTest(override=override):
+                self.assertNotEqual(parse('0.1.21.1', **override).returncode, 0)
+
     def test_update_job_missing_pid_recovery(self):
         for kind in ['update', 'job']:
             lock = self.lab / f'var/lock/obhod-{kind}.lock'
