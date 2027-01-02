@@ -21,6 +21,34 @@ class NativeChoice(unittest.TestCase):
     write = audit.Audit.write
     rpc = audit.Audit.rpc
 
+    def test_version_list(self):
+        apk = self.manager == 'apk'
+        selector = '/usr/libexec/obhod/core-select.uc'
+        def catalog(arch):
+            r = self.run_in('/usr/bin/ucode', selector, '/usr/share/obhod/core-catalog.json',
+                            arch, self.manager, 'list', '25.12' if apk else '24.10')
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return json.loads(r.stdout)
+        self.assertFalse(catalog('aarch64_cortex-a53')['installed'])
+        if apk:
+            self.write('lib/apk/db/installed',
+                       'P:obhod-core-native\nV:0.2.0-r24\n\nP:sing-box\nV:1.13.21-r500\n')
+        else:
+            self.write('usr/lib/opkg/status',
+                       'Package: obhod-core-native\nVersion: 0.2.0-24\nStatus: install ok installed\n\n'
+                       'Package: sing-box\nVersion: 1.13.21-500\nStatus: install ok installed\n\n'
+                       'Package: sing-box-tiny\nVersion: 1.13.21-300\nStatus: deinstall ok not-installed\n')
+        arm = catalog('aarch64_cortex-a53')
+        self.assertEqual(arm['installed'], dict(native='0.2.0-r24', legacy='1.13.21-obhod.5', legacyProfile='full'))
+        self.assertEqual({r['profile']:r['value'] for r in arm['native']},
+                         dict(full='0.2.0-r28', router='0.2.0-r27'))
+        self.assertTrue(all(r['downloadBytes'] > 0 and r['installedBytes'] > 0 for r in arm['native']))
+        self.assertEqual([r['profile'] for r in catalog('mipsel_24kc')['native']], ['full'])
+        self.assertEqual(catalog('unknown')['native'], [])
+        file = self.lab/'usr/share/obhod/native-packages.tsv'
+        file.write_text(file.read_text()*2)
+        self.assertIsNone(catalog('aarch64_cortex-a53')['native'])
+
     def test_status(self):
         settings = self.lab / 'etc/obhod/settings.json'
         settings.unlink(missing_ok=True)
@@ -171,6 +199,10 @@ cp /tmp/{row[3]} "$5"
             state = self.rpc('status')
             self.assertTrue(state['nativeInstalled'])
             self.assertEqual(state['nativeWireguard'], flavor == 'full')
+            versions = self.rpc('coreVersions')
+            revision = '0.2.0-r28' if flavor == 'full' else '0.2.0-r27'
+            self.assertEqual(versions['installed']['native'], revision)
+            self.assertIn(revision, [r['value'] for r in versions['native']])
             self.assertEqual(state['backend'], 'sing-box')
 
     def test_installer(self):

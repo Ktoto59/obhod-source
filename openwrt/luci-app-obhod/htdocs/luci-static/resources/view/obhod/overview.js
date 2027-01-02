@@ -103,10 +103,8 @@ return view.extend({
     this.subscription = saved.subscription || null;
     this.subscriptionRevision = saved.subscriptionRevision || '';
     this.nativeRevision = saved.nativeRevision || '';
-    this.backend = E('select', { change: function() { self.markDirty(); self.updateControls(); } }, [
-      E('option', {value:'native'},'Obhod Native · по умолчанию'),
-      E('option', {value:'sing-box'},'sing-box')
-    ]);
+    // Keep the draft selection independent from installing a package.
+    this.backend = E('input', { type:'hidden', change:function() { self.markDirty(); self.updateControls(); } });
     if (data[0].configured && !data[1]) throw new Error('Не удалось прочитать профиль. Обновите страницу.');
     var firstRun = !data[1] && !data[0].configured;
     // An existing profile without a selector predates Native.
@@ -114,7 +112,12 @@ return view.extend({
       (saved.backend === undefined ? 'sing-box' : saved.backend);
     this.explicitBackend = firstRun || saved.backend !== undefined;
     this.nativeInstall = E('button', { type:'button', 'class':'cbi-button ob-button ob-primary',
-      click:ui.createHandlerFn(this, this.installNative) }, 'Установить Obhod Native');
+      click:function() { return self.installNative(); } }, 'Установить Obhod Native');
+    this.kernelList = E('div', { 'class':'ob-kernel-list', role:'list', 'aria-label':'Сетевые ядра' });
+    this.kernelHint = E('p', { 'class':'ob-kernel-hint' });
+    this.kernelNotice = E('p', { 'class':'ob-note', role:'status' });
+    this.kernelToggle = E('button', { type:'button', 'class':'cbi-button ob-button ob-button-sm',
+      click:ui.createHandlerFn(this, this.toggleService) });
     this.nativeStatus = E('p', { 'class':'ob-note', 'aria-live':'polite', style:'overflow-wrap:anywhere' });
     this.nativeRollback = E('button', { type:'button', 'class':'cbi-button ob-button', click: ui.createHandlerFn(this, this.rollbackNative) },'Вернуть предыдущие настройки');
     if (firstRun && data[2]) {
@@ -414,10 +417,14 @@ return view.extend({
       E('div',{'class':'ob-accordion-body'},[field('Ссылки на списки', this.remoteText, 'HTTPS-ссылки на .srs или .json, по одной в строке.'),
       E('details',{'class':'ob-details'},[E('summary',{},'Примеры форматов'),E('pre',{'class':'ob-code'},'Домены: example.org\nПодсети: 203.0.113.0/24\nВнешний список: https://example.org/rules.srs\nSource JSON: {"version":3,"rules":[{"domain_suffix":["example.org"]}]}')])])]);
     this.panels.rules.appendChild(this.remoteDetails);
-    this.panels.protocols.appendChild(card('Сетевое ядро','Перед сменой выключите Обход. Выберите ядро и сохраните настройки. Подключения и списки останутся на месте.',[
-      field('Использовать',this.backend),this.nativeStatus,this.nativeInstall,this.nativeRollback]));
+    this.nativeDetails = E('details', { 'class':'ob-details ob-kernel-details' }, [
+      E('summary', {}, 'Состояние и восстановление Native'), this.nativeStatus, this.nativeRollback ]);
+    this.panels.protocols.appendChild(card('Сетевое ядро', '', [
+      this.backend, this.kernelList, this.kernelNotice,
+      E('div', { 'class':'ob-kernel-footer' }, [this.kernelHint, this.kernelToggle]) ]));
     var protocolGrid=E('div',{'class':'ob-columns'});
-    this.legacyControls=protocolGrid;
+    this.legacyControls=E('details', { 'class':'ob-details ob-kernel-details' }, [
+      E('summary', {}, 'Другие версии и наборы sing-box'), protocolGrid ]);
     protocolGrid.appendChild(card('Ядро протоколов', '', [
       kv('Ядро',this.installedCore),kv('Набор',this.installedFlavor),kv('Состояние',this.installedState),
       field('Набор протоколов', this.protocols), field('Версия ядра',this.coreVersion),this.coreVersionHelp,
@@ -426,7 +433,8 @@ return view.extend({
       this.coreState,kv('Скачивание',this.downloadSize),kv('После распаковки',this.installedSize),
       E('details', { 'class': 'ob-details' }, [E('summary', {}, 'Технические подробности и совместимость'),this.protocolHelp, E('p', { 'class': 'ob-help' }, 'Прокси используют sing-box-tiny, WireGuard — полный sing-box. На поддерживаемых MIPS/ARM64 автоматически устанавливается совместимое ядро Обхода с исправлением таблиц маршрутизации и встроенными DNS-группами. Протоколы входят в общее ядро: выбор одного не уменьшает его дальше. Перед установкой проверяется место; малый объём ОЗУ вызывает предупреждение.')]),
       E('div',{'class':'ob-inline-footer'},[E('span',{'class':'ob-help'},'Опасное действие'),this.removeCoreButton])]));
-    this.panels.protocols.appendChild(protocolGrid);
+    this.panels.protocols.appendChild(this.legacyControls);
+    this.panels.protocols.appendChild(this.nativeDetails);
     var networkGrid=E('div',{'class':'ob-columns ob-network-grid'});
     networkGrid.appendChild(card('Локальная сеть', 'Трафик каких интерфейсов нужно обрабатывать. WAN обычно добавлять не нужно.', [field('Добавить интерфейс',this.interfaceSelect),field('Выбранные устройства / ручной ввод', this.interfaces, 'Обычно br-lan. Несколько имён укажите через запятую.')]));
     this.dnsSingleFields = E('div',{'class':'ob-grid'},[field('Провайдер',this.dnsPreset),field('Протокол',this.dnsProtocol),field('DNS-сервер',this.dnsServer),this.dnsPathField]);
@@ -512,7 +520,9 @@ return view.extend({
     this.awaitingStatus = false;
     if (value.applyBusy && !value.jobBusy)
       value = Object.assign({}, value, { jobBusy:true, jobAction:'apply', jobMessage:'Служба завершает настройку сети…' });
+    var coreFinished = !value.coreBusy && (this.coreChangeStarted || this.lastStatus?.coreBusy);
     this.lastStatus = value;
+    if (coreFinished) this.reloadCoreCatalog();
     var activeNative=value.backend==='native', receipt={};
     try { receipt=JSON.parse(value.nativeStatus || '{}'); } catch (_) {}
     // One follow-up per outstanding recovery on the visible page. During
@@ -530,6 +540,9 @@ return view.extend({
       'Сетевые правила ещё не подтверждены. Проверим состояние повторно.' :
       'Сетевые правила ещё не подтверждены. Требуется восстановление.');
     if(value.error) summary.push(value.error);
+    this.kernelWarning = activeNative && (value.error || receipt.error?.reason ||
+      (receipt.networkPending ? 'Сетевые правила ещё не подтверждены.' : '') ||
+      (receipt.pending || value.nativePending ? 'Есть изменения, ожидающие перезапуска.' : ''));
     this.nativeStatus.textContent = value.nativeInstalled === false
       ? 'Установите экспериментальное ядро Native. До сохранения выбранное ядро не изменится.'
       : activeNative ? summary.filter(Boolean).join(' · ')
@@ -573,10 +586,8 @@ return view.extend({
     this.coreBadge.textContent=value.coreBusy?'Операция…':installed?'Установлено':'Не установлено';
     this.coreBadge.classList.toggle('ob-badge-green',installed && !value.coreBusy);
     var busy=!!(value.coreBusy || value.updateBusy || value.jobBusy);
-    this.coreButton.disabled = !!(value.running || value.enabled || busy || this.coreCatalog.unavailable);
     this.removeCoreButton.disabled=!!(activeNative || value.running || value.enabled || busy || !value.coreFlavor);
     this.removeCoreButton.title=value.running || value.enabled?'Сначала выключите Обход.':'Подключения и списки сохранятся.';
-    this.protocols.disabled = busy;this.coreVersion.disabled=busy || !!this.coreCatalog.unavailable;
     this.restartButton.hidden=!value.running;
     this.restartButton.disabled=busy || !value.running;
     this.restartButton.title='Перезапуск с сохранёнными настройками. Несохранённые изменения не применяются.';
@@ -626,14 +637,16 @@ return view.extend({
   updateControls: function() {
     if (!this.lastStatus) return;
     var state = this.lastStatus, busy = !!(state.updateBusy || state.coreBusy || state.jobBusy);
-    this.backend.disabled=!!(state.running || state.enabled || busy);
+    var packageBusy = !!(busy || this.coreRefresh || this.coreChangeStarted);
+    this.backend.disabled = !!(state.running || state.enabled || packageBusy);
+    this.coreButton.disabled = this.backend.disabled || !!this.coreCatalog.unavailable;
+    this.protocols.disabled = packageBusy;
+    this.coreVersion.disabled = packageBusy || !!this.coreCatalog.unavailable;
     this.nativeStatus.hidden=this.backend.value!=='native';
-    this.nativeInstall.hidden = this.nativeStatus.hidden || !!(state.nativeInstalled && state.nativeWireguard);
-    this.nativeInstall.disabled = this.backend.disabled;
-    this.nativeInstall.textContent = state.nativeInstalled ? 'Установить полное ядро Native' : 'Установить Obhod Native';
     this.nativeRollback.hidden=state.backend!=='native' || !state.running;
     this.nativeRollback.disabled=busy || this.dirty;
-    this.legacyControls.hidden=this.backend.value==='native';
+    this.nativeDetails.hidden=this.nativeStatus.hidden || state.nativeInstalled===false;
+    this.renderKernelList(state, busy);
     this.dnsPrepareButton.hidden = state.dnsPoolReady === true;
     this.dnsPrepareButton.disabled = busy;
     this.updateSubscription(state, busy);
@@ -996,6 +1009,116 @@ return view.extend({
     this.renderTunnels();this.updatePresets();this.updateDnsFields();this.renderDomains();this.markDirty(true);
   },
 
+  reloadCoreCatalog: function() {
+    var self = this;
+    this.coreChangeStarted = false;
+    var request = coreVersions().catch(function() { return {unavailable:true}; }).then(function(data) {
+      if (self.coreRefresh !== request) return;
+      self.coreRefresh = null;
+      self.coreCatalog = data || {unavailable:true};
+      self.updateCoreVersions();
+      self.updateProtocolHelp();
+      self.updateControls();
+    });
+    this.coreRefresh = request;
+    return request;
+  },
+
+  chooseKernel: function(backend) {
+    if (this.backend.disabled || this.backend.value === backend || this.coreRefresh) return;
+    this.backend.value = backend;
+    this.markDirty();
+  },
+
+  nativeCandidate: function() {
+    return (this.coreCatalog.native || []).find(function(row) { return row.profile === 'full'; });
+  },
+
+  renderKernelList: function(state, busy) {
+    var self = this, catalog = this.coreCatalog, installed = catalog.installed || {};
+    var locked = !!(busy || this.coreRefresh || this.coreChangeStarted || state.running || state.enabled);
+    var selected = this.backend.value, active = state.backend || this.savedFields?.backend?.value || selected;
+    var hasNative = !!state.nativeInstalled;
+    var hasLegacy = state.legacyInstalled != null ? state.legacyInstalled : active === 'sing-box' && !!state.version;
+    var native = this.nativeCandidate();
+    var legacyProfile = installed.legacyProfile || (state.coreFlavor === 'sing-box-tiny' ? 'lite' : 'full');
+    var legacy = (catalog.versions || []).find(function(row) { return row.profile === legacyProfile && row.recommended; });
+    var nativeVersion = hasNative && installed.native;
+    var legacyVersion = hasLegacy && (installed.legacy || (active === 'sing-box' && (state.version || '').replace(/^sing-box version /,'')));
+    var nativeNew = native && nativeVersion && this.newerNative(native.value, nativeVersion);
+    if (active === 'native' && nativeVersion && this.statusDetail.textContent === state.version)
+      this.statusDetail.textContent = 'Obhod Native ' + nativeVersion + ' · экспериментальная сборка';
+    var changed = selected !== (this.savedFields?.backend?.value || active);
+    var signature = JSON.stringify([selected, active, state.running, locked, hasNative, hasLegacy, nativeVersion,
+      legacyVersion, state.nativeWireguard, legacyProfile, native, legacy, catalog.unavailable, catalog.native == null, this.coreSizes[legacyProfile]]);
+    this.kernelToggle.hidden = !state.configured || changed || !(state.running || state.enabled || state.version);
+    this.kernelToggle.disabled = !!busy || !!this.coreRefresh || !!this.coreChangeStarted || this.serviceButton.disabled;
+    this.kernelToggle.textContent = state.running || state.enabled ? 'Выключить Обход' : 'Включить Обход';
+    this.kernelHint.textContent = busy ? this.busyReason() : this.coreRefresh ? 'Уточняем версии…' :
+      state.running || state.enabled ? 'Для установки или смены ядра выключите Обход. Подключения и правила сохранятся.' :
+      changed ? 'Сохраните изменения, чтобы использовать выбранное ядро.' :
+      'Установка обновляет пакет. Для смены ядра нажмите «Выбрать» и сохраните настройки.';
+    this.kernelNotice.textContent = (state.coreState === 'error' && state.coreMessage) || this.kernelWarning ||
+      (catalog.unavailable ? 'Не удалось загрузить версии. Обновите страницу.' : '') ||
+      (state.coreState === 'done' && !state.running && state.coreMessage) || '';
+    this.kernelNotice.hidden = !this.kernelNotice.textContent;
+    if (signature === this.kernelSignature) return;
+    this.kernelSignature = signature;
+    this.kernelList.replaceChildren();
+    function action(text, callback, primary) {
+      var button = E('button',{ type:'button', 'class':'cbi-button ob-button ob-button-sm' + (primary?' ob-primary':''),
+        click:ui.createHandlerFn(self, callback) },text);
+      button.disabled = locked;
+      return button;
+    }
+    function add(id, name, version, flavor, available, has, update, install) {
+      var using = active === id && has && state.running, chosen = selected === id;
+      var mark = using ? 'Работает' : chosen ? 'Выбрано' : has ? 'Установлено' : '';
+      var badges = [E('strong', {}, name)];
+      if (mark) badges.push(E('span', { 'class':'ob-kernel-mark' + (using ? ' is-live' : '') }, mark));
+      var title = E('div', { 'class':'ob-kernel-name' }, badges);
+      var detail = [has ? (version || 'Версия неизвестна') : (available?.value || 'Нет подходящего пакета')];
+      if (flavor) detail.push(flavor);
+      var body = [title, E('div', { 'class':'ob-kernel-version' }, detail.join(' · '))];
+      var actions = [];
+      if (has && !chosen) actions.push(action('Выбрать', function() { self.chooseKernel(id); }));
+      if (available && (update || !has)) {
+        var size = available.downloadBytes ? (available.downloadBytes/1048576).toLocaleString('ru-RU',{maximumFractionDigits:1})+' МБ' : '';
+        if (update) body.push(E('div', { 'class':'ob-kernel-new' }, [
+          E('strong',{},'Доступно обновление'), E('span',{},available.value + (size ? ' · '+size : '')) ]));
+        else if (size) body[1].appendChild(document.createTextNode(' · '+size));
+        actions.push(install);
+      }
+      self.kernelList.appendChild(E('div', { 'class':'ob-kernel-row' + (using?' is-live':''), role:'listitem', 'data-backend':id }, [
+        E('div',{ 'class':'ob-kernel-info' },body), E('div',{ 'class':'ob-inline-actions' },actions) ]));
+    }
+    this.nativeInstall.hidden = !native || !!(hasNative && !nativeNew && (state.nativeWireguard || nativeVersion));
+    this.nativeInstall.disabled = locked || this.nativeInstall.hidden;
+    this.nativeInstall.textContent = hasNative ? (state.nativeWireguard ? 'Обновить' : 'Установить полную') : 'Установить';
+    add('native', 'Obhod Native', nativeVersion,
+      hasNative && !state.nativeWireguard ? 'Прокси' : native || hasNative ? 'Прокси и WireGuard' : '',
+      native, hasNative, hasNative && !this.nativeInstall.hidden, this.nativeInstall);
+    var offer = catalog.unavailable ? null : legacy || Object.assign({},this.coreSizes[legacyProfile],{
+      value:this.coreSizes[legacyProfile]?.version || 'Из репозитория OpenWrt'});
+    var legacyInstall = action('Установить', function() {
+      self.protocols.value = legacyProfile === 'lite' ? 'proxy' : 'all';
+      self.updateCoreVersions();
+      self.coreVersion.value = legacy ? legacy.value : 'auto';
+      self.updateProtocolHelp();
+      return self.installProtocols();
+    });
+    add('sing-box','sing-box',legacyVersion, legacyProfile === 'lite' ? 'Прокси' : 'Прокси и WireGuard',
+      offer, hasLegacy, false, legacyInstall);
+  },
+
+  newerNative: function(candidate, installed) {
+    var pattern = /^([0-9]+)\.([0-9]+)\.([0-9]+)-r([0-9]+)$/;
+    var a = pattern.exec(candidate), b = pattern.exec(installed);
+    if (!a || !b) return false;
+    for (var i=1; i<=4; i++) if (+a[i] !== +b[i]) return +a[i] > +b[i];
+    return false;
+  },
+
   updateCoreVersions: function() {
     var previous=this.coreVersion.value, profile=this.protocols.value==='proxy'?'lite':'full';
     var rows=(this.coreCatalog.versions || []).filter(function(row){return row.profile===profile;});
@@ -1015,7 +1138,7 @@ return view.extend({
     var profile=this.protocols.value==='proxy'?'lite':'full', selected=(this.coreCatalog.versions || []).find(function(row){return row.profile===profile && row.value===this.coreVersion.value;},this);
     var size=selected || this.coreSizes[profile];
     this.coreVersionHelp.textContent=this.coreCatalog.unavailable?'Установка недоступна, пока не загружен каталог версий.':selected && !selected.recommended
-      ?'Для отката на эту сборку нужна прежняя версия приложения. В текущей версии Обхода требуется ядро .4; при запуске оно будет установлено автоматически. Подключения сохранятся.'
+      ?'Для отката на эту сборку может потребоваться прежняя версия приложения. При запуске Обход проверит совместимость ядра и при необходимости обновит его. Подключения сохранятся.'
       :selected?'Совместимая сборка Обхода для вашего роутера. Скачивание проверяется по SHA-256.':'Будет установлен пакет, доступный в репозитории вашей версии OpenWrt.';
     function mb(bytes){return (bytes/1048576).toLocaleString('ru-RU',{maximumFractionDigits:1});}
     this.downloadSize.textContent=size?'≈ '+mb(size.downloadBytes)+' МБ':'Нет данных';
@@ -1091,18 +1214,28 @@ return view.extend({
     this.serverEmpty.textContent = this.tunnelRows.length ? 'По этому запросу серверы не найдены.' : 'Здесь появятся ваши серверы. Добавьте подключение в блоке импорта выше.';
   },
 
+  packageOperation: function(call) {
+    var self = this, state = this.lastStatus;
+    if (this.coreRefresh || this.coreChangeStarted || state.running || state.enabled ||
+        state.coreBusy || state.updateBusy || state.jobBusy) return Promise.resolve(false);
+    this.coreChangeStarted = true;
+    this.updateControls();
+    return this.operation(call).then(function(ok) {
+      if (!ok) { self.coreChangeStarted = false; self.updateControls(); }
+      return ok;
+    });
+  },
+
   installNative: function() {
-    var state = this.lastStatus;
-    if (this.backend.value !== 'native' || state.running || state.enabled || state.coreBusy ||
-        state.updateBusy || state.jobBusy || (state.nativeInstalled && state.nativeWireguard)) return Promise.resolve();
-    return this.operation(function() { return installCore('native','auto'); });
+    if (!this.nativeCandidate() || this.nativeInstall.hidden) return Promise.resolve(false);
+    return this.packageOperation(function() { return installCore('native','auto'); });
   },
 
   installProtocols: function() {
     var self = this;
-    if (this.lastStatus.running || this.lastStatus.enabled || this.lastStatus.coreBusy || this.lastStatus.updateBusy || this.lastStatus.jobBusy || this.coreCatalog.unavailable) return Promise.resolve();
+    if (this.coreCatalog.unavailable) return Promise.resolve(false);
     var profile = this.protocols.value === 'proxy' ? 'lite' : 'full';
-    return this.operation(function() {
+    return this.packageOperation(function() {
       return installCore(profile,self.coreVersion.value).then(function(result) {
         if (result.ok) ui.addNotification(null, E('p', {}, 'Установка запущена. Состояние обновится автоматически; страницу можно оставить открытой.'), 'info');
         return result;
@@ -1119,7 +1252,7 @@ return view.extend({
       E('div',{'class':'right ob-inline-actions'},[
         E('button',{type:'button','class':'cbi-button',click:function(){ui.hideModal();}},'Отмена'),
         E('button',{type:'button','class':'cbi-button ob-button ob-danger',click:ui.createHandlerFn(this,function(){
-          ui.hideModal();return self.operation(function(){return removeCore();});
+          ui.hideModal();return self.packageOperation(function(){return removeCore();});
         })},'Удалить ядро')])]);
     return Promise.resolve();
   },

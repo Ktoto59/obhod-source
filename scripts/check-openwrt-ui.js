@@ -107,7 +107,10 @@ app.whenReady().then(async () => {
             routeCheckedAt:Math.floor(Date.now()/1000),routeReceivedAt:Math.floor(Date.now()/1000) };
         }
         if(spec.method==='interfaces') return {devices:[{name:'br-lan',label:'lan · br-lan · 192.0.2.1',up:true},{name:'br-guest',label:'guest · br-guest',up:true}]};
-        if(spec.method==='coreVersions') return {versions:['lite','full'].flatMap(profile=>[{profile,value:'1.13.21-obhod.5',recommended:true,downloadBytes:11010846,installedBytes:31160083},{profile,value:'1.13.21-obhod.3',recommended:false,downloadBytes:11000000,installedBytes:31000000}])};
+        if(spec.method==='coreVersions') return {installed:{},native:[
+          {profile:'full',value:'0.2.0-r28',downloadBytes:6180274,installedBytes:16675278},
+          {profile:'router',value:'0.2.0-r27',downloadBytes:4800246,installedBytes:14230498}
+        ],versions:['lite','full'].flatMap(profile=>[{profile,value:'1.13.21-obhod.5',recommended:true,downloadBytes:11010846,installedBytes:31160083},{profile,value:'1.13.21-obhod.3',recommended:false,downloadBytes:11000000,installedBytes:31000000}])};
         if(spec.method==='removeCore') {removals++;coreBusy=true;return {ok:true};}
         if(spec.method==='coreSizes') return {lite:{downloadBytes:11010846,installedBytes:31160083},full:{downloadBytes:15601977,installedBytes:44487113}};
         if(spec.method==='service') {
@@ -381,11 +384,13 @@ app.whenReady().then(async () => {
       assert(saves === 1 && notifications.at(-1).includes('окончания установки'), 'Save blocked during package operation');
       coreBusy = false; coreFlavor = 'sing-box'; wireguard = true;
       page.updateStatus(await rpc.declare({method:'status'})());
+      assert(page.coreButton.disabled && page.coreRefresh, 'Block a second package request until versions refresh');
+      await page.coreRefresh;
       page.protocols.value = 'proxy';page.updateCoreVersions();page.coreVersion.value='1.13.21-obhod.3';page.updateProtocolHelp();
       assert(page.coreVersionHelp.textContent.includes('отката'),'Older version explains rollback limitations');
       await page.installProtocols();
       assert(coreRequests[1] === 'lite' && coreVersionRequests[1]==='1.13.21-obhod.3', 'Proxy selection installs the chosen older tiny version');
-      coreBusy = false; page.updateStatus(await rpc.declare({method:'status'})()); page.markDirty();
+      coreBusy = false; page.updateStatus(await rpc.declare({method:'status'})()); await page.coreRefresh; page.markDirty();
       await page.updateObhod('check');
       assert(updateRequests[0]==='check' && !page.updateInstall.hidden && page.updateInstall.disabled, 'Update check shows release and protects unsaved drafts');
       assert(page.updateDetails.open && page.updateBadge.textContent==='Новая версия','An available update opens the panel and remains visible in its summary');
@@ -411,9 +416,10 @@ app.whenReady().then(async () => {
       try { await unreadable.load(); } catch (_) { rejected = true; }
       assert(rejected, 'Unreadable saved profile must not silently become empty');
       const initial = new Function('view','rpc','fs','ui','poll','core','E','L','uci', ${JSON.stringify(source)})(view,rpc,fs,ui,{add:()=>{}},core,E,pageL,uci);
-      initial.render([{ configured: false }, '', JSON.stringify({version:1,presetIds:['discord','telegram']})]);
+      initial.render([{ configured: false }, '', JSON.stringify({version:1,presetIds:['discord','telegram']}), {}, {},
+        await rpc.declare({method:'coreVersions'})()]);
       window.firstRunPage = initial;
-      assert(initial.backend.value === 'native' && initial.legacyControls.hidden && !initial.nativeInstall.hidden,
+      assert(initial.backend.value === 'native' && !initial.legacyControls.open && !initial.nativeInstall.hidden && initial.kernelList.contains(initial.nativeInstall),
         'Fresh LuCI opens on Native and offers installation');
       assert(page.backend.value === 'sing-box', 'Existing legacy settings have priority over the new default');
       initial.updateStatus({configured:false,backend:'native',nativeInstalled:false});
@@ -424,7 +430,7 @@ app.whenReady().then(async () => {
       initial.backend.value='sing-box'; initial.backend.dispatchEvent(new Event('change'));
       assert(!initial.legacyControls.hidden && initial.nativeStatus.hidden, 'Manual choice is possible while stopped');
       initial.cancelChanges();
-      assert(initial.backend.value==='native' && initial.legacyControls.hidden, 'Cancel restores the Native selector');
+      assert(initial.backend.value==='native' && !initial.legacyControls.open && !initial.dirty, 'Cancel restores the Native selector');
       assert(initial.profile.tunnels.length === 0 && initial.presetInputs.discord.checked && initial.presetInputs.telegram.checked, 'Installer defaults appear without bundled tunnels');
       assert(!initial.group.checked && !initial.ipv6.checked && !initial.presetInputs.youtube.checked, 'Fresh settings do not check every false boolean');
       const fullPage = new Function('view','rpc','fs','ui','poll','core','E','L','uci', ${JSON.stringify(source)})(view,rpc,fs,ui,{add:()=>{}},core,E,pageL,uci);
@@ -438,6 +444,52 @@ app.whenReady().then(async () => {
       chosenNative.render([{configured:true,backend:'native',nativeInstalled:true,running:true},JSON.stringify({...applied,backend:'native'}),JSON.stringify({version:1,backend:'sing-box',presetIds:[]})]);
       assert(chosenNative.backend.value==='native' && chosenNative.backend.disabled && chosenNative.nativeInstall.disabled,
         'Existing configuration wins over installer defaults and running service locks the selector');
+      const packagePage = chosenNative;
+      const installedCatalog = await rpc.declare({method:'coreVersions'})();
+      installedCatalog.installed = {native:'0.2.0-r24', legacy:'1.13.21-obhod.5', legacyProfile:'full'};
+      const nativeState = {configured:true, backend:'native', version:'Obhod Native 0.2.0-experimental',
+        nativeInstalled:true, legacyInstalled:true, nativeWireguard:true, running:true, enabled:true,
+        nativeStatus:JSON.stringify({active:'settings-revision',generation:1,result:'running',durationUs:0,oldFlows:0})};
+      packagePage.coreCatalog=installedCatalog;
+      packagePage.updateCoreVersions();
+      packagePage.updateStatus(nativeState);
+      packagePage.selectTab('protocols');
+      const list = packagePage.kernelList;
+      const nativeRow = () => list.querySelector('[data-backend="native"]');
+      const otherRow = () => list.querySelector('[data-backend="sing-box"]');
+      const numRequests = coreRequests.length;
+      assert(nativeRow().textContent.includes('0.2.0-r24') && nativeRow().textContent.includes('0.2.0-r28') &&
+        nativeRow().textContent.includes('Работает') && nativeRow().textContent.includes('Доступно обновление') &&
+        otherRow().textContent.includes('1.13.21-obhod.5'), 'A full Native install keeps its available upgrade visible beside sing-box');
+      assert(!list.textContent.includes('settings-revision') && !packagePage.nativeDetails.open, 'Package versions do not expose configuration revisions');
+      assert(packagePage.nativeInstall.disabled && otherRow().querySelector('button').disabled && !packagePage.dirty,
+        'Running service can browse package versions without changing the profile');
+      await packagePage.installNative();
+      assert(coreRequests.length === numRequests, 'Running service blocks native install even when directly invoked');
+      packagePage.updateStatus({...nativeState,enabled:false,running:false});
+      otherRow().querySelector('button').click(); await handlerWork;
+      assert(packagePage.backend.value==='sing-box' && packagePage.dirty,'Use installed sing-box from the list');
+      packagePage.cancelChanges();
+      assert(packagePage.backend.value==='native' && !packagePage.dirty, 'Cancelling the list selection restores Native');
+      assert(!packagePage.nativeInstall.disabled && !packagePage.nativeInstall.hidden,'Full r24 can update to full r28 while stopped');
+      packagePage.nativeInstall.click();
+      await new Promise(resolve=>setTimeout(resolve,0));
+      assert(coreRequests.length===numRequests+1 && coreRequests.at(-1)==='native' && coreVersionRequests.at(-1)==='auto',
+        'The visible update button requests the pinned full package');
+      coreBusy=false; packagePage.updateStatus({...nativeState,enabled:false,running:false});
+      await new Promise(resolve=>setTimeout(resolve,0));
+      packagePage.coreCatalog=installedCatalog;
+      installedCatalog.installed.native='0.2.0-r28';
+      packagePage.updateStatus(nativeState);
+      assert(packagePage.nativeInstall.hidden && !list.textContent.includes('Доступно обновление') &&
+        list.textContent.includes('0.2.0-r28'), 'Installed latest build is not offered twice');
+      installedCatalog.installed.native='0.2.0-r30';
+      packagePage.updateStatus(nativeState);
+      assert(packagePage.nativeInstall.hidden && !nativeRow().textContent.includes('r28'), 'Do not offer a downgrade as an update');
+      installedCatalog.installed.native='0.2.0-r24';
+      packagePage.updateStatus(nativeState);
+      window.packagePage=packagePage;
+      window.packageState=nativeState;
       assert(!initial.dnsMode,'New installations do not offer legacy DNS');
       page.tunnelRows.forEach((row,index)=>{row.input.checked=index<2;}); page.updateAll();
       page.updateStatus({running:false,version:'sing-box version 1.13.21',coreFlavor:'sing-box-tiny',wireguard:false});
@@ -594,6 +646,18 @@ app.whenReady().then(async () => {
       fs.writeFileSync(path.join(screenshots, 'native-first-'+width+'.png'),
         (await window.webContents.capturePage({x:0,y:0,width,height})).toPNG());
     }
+    await window.webContents.executeJavaScript("document.getElementById('page').replaceChildren(packagePage.root); packagePage.selectTab('protocols'); setObhodTestTheme(true);scrollTo(0,0)");
+    for (const width of [1180,390,320]) {
+      window.setContentSize(width,1100);
+      await paint();
+      const height=await window.webContents.executeJavaScript("(()=>{const r=packagePage.nativeInstall.getBoundingClientRect();if(!r.width || r.right>innerWidth || document.documentElement.scrollWidth>innerWidth)throw Error('Core list layout '+innerWidth);return Math.min(innerHeight,Math.ceil(packagePage.root.getBoundingClientRect().bottom+20));})()");
+      fs.writeFileSync(path.join(screenshots,'kernels-upgrade-'+width+'.png'),(await window.webContents.capturePage({x:0,y:0,width,height})).toPNG());
+    }
+    window.setContentSize(1180,1000);
+    await window.webContents.executeJavaScript("packagePage.coreCatalog.installed.native='0.2.0-r28';packagePage.updateStatus(packageState);setObhodTestTheme(false);scrollTo(0,0)");
+    await paint();
+    const currentHeight=await window.webContents.executeJavaScript("Math.min(innerHeight,Math.ceil(packagePage.root.getBoundingClientRect().bottom+20))");
+    fs.writeFileSync(path.join(screenshots,'kernels-current.png'),(await window.webContents.capturePage({x:0,y:0,width:1180,height:currentHeight})).toPNG());
     clearTimeout(timeout); app.exit(0);
   } catch (error) { clearTimeout(timeout); console.error(error.stack || error); app.exit(1); }
 });

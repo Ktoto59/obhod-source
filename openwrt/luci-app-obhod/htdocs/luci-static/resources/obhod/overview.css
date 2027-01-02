@@ -392,3 +392,35 @@ to { opacity:1;transform:none }
 
 .obhod-app .ob-route-notes { display:grid;gap:3px }
 .obhod-app .ob-route-notes > :empty { display:none }
+
+/* Core packages are visible even while the service prevents changes. */
+.obhod-app .ob-kernel-row, .obhod-app .ob-kernel-footer {
+  display:flex; align-items:center; justify-content:space-between; gap:16px;
+  border-top:1px solid var(--ob-border); padding:18px 0;
+}
+.obhod-app .ob-kernel-info { min-width:0; overflow-wrap:anywhere; }
+.obhod-app .ob-kernel-name, .obhod-app .ob-kernel-new {
+  display:flex; align-items:center; flex-wrap:wrap; gap:6px 12px;
+}
+.obhod-app .ob-kernel-name strong { color:var(--ob-text); font-size:15px; font-weight:650; }
+.obhod-app .ob-kernel-mark { display:inline-flex; align-items:center; gap:6px; font-size:12px; color:var(--ob-muted); }
+.obhod-app .ob-kernel-mark.is-live { color:var(--ob-success); }
+.obhod-app .ob-kernel-mark.is-live::before { content:''; width:7px; height:7px; border-radius:50%; background:currentColor; }
+.obhod-app .ob-kernel-version, .obhod-app .ob-kernel-new, .obhod-app .ob-kernel-hint {
+  line-height:1.55; font-size:12.5px; color:var(--ob-muted); margin:4px 0 0;
+}
+.obhod-app .ob-kernel-new { color:var(--ob-text); margin-top:7px; }
+.obhod-app .ob-kernel-new strong { color:var(--ob-accent); font-weight:600; }
+.obhod-app .ob-kernel-row .ob-button { min-width:114px; }
+.obhod-app .ob-kernel-row .ob-inline-actions { justify-content:flex-end; }
+.obhod-app .ob-kernel-footer { padding:15px 0 0; }
+.obhod-app .ob-kernel-hint { margin:0; }
+.obhod-app .ob-kernel-footer .ob-button { flex:none; }
+.obhod-app .ob-kernel-details { margin:0; }
+.obhod-app .ob-kernel-details > summary { font-size:12.5px; padding:5px 0; color:var(--ob-text); }
+.obhod-app .ob-kernel-details[open] > summary { margin-bottom:10px; }
+@media (max-width:640px) {
+  .obhod-app .ob-kernel-row, .obhod-app .ob-kernel-footer { align-items:stretch; flex-direction:column; gap:12px; }
+  .obhod-app .ob-kernel-row .ob-button { flex:1; }
+  .obhod-app .ob-kernel-row .ob-inline-actions:empty { display:none; }
+}
